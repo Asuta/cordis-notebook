@@ -18,6 +18,8 @@ export interface CanvasSession {
   redo: Map<string, HistoryOperation[][]>
   draft(node: CanvasNode, key: string, value: unknown): void
   board(): CanvasBoard
+  job(id: string): CanvasState['jobs'][number] | undefined
+  jobsFor(nodeId: string): ReadonlyArray<CanvasState['jobs'][number]>
   read(): { board: CanvasBoard; boards: { id: string; title: string }[]; assets: CanvasState['assets']; jobs: CanvasState['jobs']; types: NonNullable<CanvasState['types']>; providers: NonNullable<CanvasState['providers']>; actions: Pick<CanvasAction, 'id' | 'label' | 'schema'>[]; dirty: boolean }
   editable(): boolean
   /** Applies locally immediately; defaults to awaiting durable confirmation. */
@@ -36,7 +38,7 @@ export interface CanvasSession {
   duplicateBoard(id: string): Promise<CanvasBoard>
   renameBoard(id: string, title: string): Promise<void>
   importImage(input: { path: string }): Promise<CanvasAsset>
-  rememberAsset(asset: CanvasAsset): CanvasAsset
+  rememberAsset(asset: CanvasAsset, options?: { repaint?: boolean }): CanvasAsset
   imageUrl(id: string, thumbnail?: boolean): string
   mediaKind(asset?: CanvasAsset): 'image' | 'video'
   mediaUrl(asset: CanvasAsset): string

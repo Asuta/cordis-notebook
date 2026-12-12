@@ -1,3 +1,35 @@
+// Snapshot bounds once per marquee gesture. Very large cards/queries fall back
+// to testing their bounds directly rather than allocating unbounded grid cells.
+export function selectionIndex(nodes, size) {
+  const cells = new Map(), large = [], boxes = []
+  const cell = value => Math.floor(value / 512)
+  function visit(box, limit, fn) {
+    const left = cell(box.left), top = cell(box.top), right = cell(box.right), bottom = cell(box.bottom)
+    if ((right - left + 1) * (bottom - top + 1) > limit) return false
+    for (let x = left; x <= right; x++) for (let y = top; y <= bottom; y++) fn(x + ':' + y)
+    return true
+  }
+  for (const node of nodes) {
+    const { width, height } = size(node)
+    const box = { id: node.id, left: node.x, top: node.y, right: node.x + width, bottom: node.y + height }
+    boxes.push(box)
+    if (!visit(box, 64, key => {
+      if (!cells.has(key)) cells.set(key, [])
+      cells.get(key).push(box)
+    })) large.push(box)
+  }
+  return (start, end) => {
+    const area = { left: Math.min(start.x, end.x), top: Math.min(start.y, end.y), right: Math.max(start.x, end.x), bottom: Math.max(start.y, end.y) }
+    const hits = new Set()
+    function test(box) {
+      if (box.right >= area.left && box.left <= area.right && box.bottom >= area.top && box.top <= area.bottom) hits.add(box.id)
+    }
+    if (visit(area, boxes.length, key => cells.get(key)?.forEach(test))) large.forEach(test)
+    else boxes.forEach(test)
+    return hits
+  }
+}
+
 export function cardBounds(nodes, size) {
   if (!nodes.length) return null
   const x = Math.min(...nodes.map(n => n.x)), y = Math.min(...nodes.map(n => n.y))

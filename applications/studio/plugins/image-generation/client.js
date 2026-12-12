@@ -5,6 +5,7 @@ import { createLibraryUI } from './library-ui.js'
 import { createCardLayout } from './card-layout.js'
 import { createPromptOptimizer } from './prompt-optimizer.js'
 import { defaultProvider, orderedProviders } from './providers.js'
+import { modelKey } from './references.js'
 
 export default function (ctx, sdk) {
   const s = ctx.canvasSession, view = ctx.canvasUI
@@ -37,7 +38,7 @@ export default function (ctx, sdk) {
     return [...new Set([...(node.references || []).map(ref => ref.assetId), ...connected.map(source => source?.resolvedOutput?.assetId || source?.assetId)])]
       .filter(id => s.state.assets[id]?.kind === 'image')
   }
-  const latestJob = node => (s.state.jobs || []).filter(job => job.boardId === s.boardId && job.nodeId === node.id).at(-1)
+  const latestJob = node => s.jobsFor(node.id).at(-1)
   s.actions.register(ctx, { id: 'generate', label: '生成图片或视频', schema: { type: 'object', properties: { nodeId: { type: 'string' } }, required: ['nodeId'] },
     async run({ nodeId, revision }) {
       const boardId = s.boardId
@@ -83,7 +84,7 @@ export default function (ctx, sdk) {
       const provider = selectedProvider(node), entry = provider && details.get(provider.id + ':' + (provider.catalogVersion || '') + ':' + node.model);
       const inputs = board().edges.filter(edge => edge.to === node.id).map(edge => [edge, board().nodes.find(source => source.id === edge.from)]);
       const assetIds = [...(node.references || []).map(ref => ref.assetId), ...inputs.map(([, source]) => source?.resolvedOutput?.assetId || source?.assetId)];
-      const jobs = (s.state.jobs || []).filter(job => job.boardId === s.boardId && job.nodeId === node.id).map(({ id, status, error, provider, remote }) => [id, status, error, provider, remote?.taskId]);
+      const jobs = s.jobsFor(node.id).map(({ id, status, error, provider, remote }) => [id, status, error, provider, remote?.taskId]);
       return [s.state.providers, s.state.types, inputs, assetIds.map(id => s.state.assets[id]), jobs, !!entry?.loaded, entry?.error, library.renderKey(), promptOptimizer.renderKey()];
     },
     selectionGroup(node, cardView) { return node.type === 'generator' ? [node, ...cardView.board().nodes.filter(item => item.sourceNodeId === node.id)] : null },
@@ -146,7 +147,7 @@ export default function (ctx, sdk) {
         body.append(area)
       }
       else if (provider?.models?.length) {
-        const modelLabel = provider.id === 'four-dai' ? '4dai 模型' : provider.id === 'sudeng' ? '速登模型' : '图片模型'
+        const modelLabel = provider.id === 'four-dai' ? '4dai 模型' : provider.id === 'sudeng' ? '速登模型' : provider.id === 'pixel' ? 'AI Pixel 模型' : '图片模型'
         const select = el('select', { 'aria-label': modelLabel })
         for (const item of provider.models) select.append(el('option', { value: item.id }, item.label))
         const selected = node.model || provider.model
@@ -157,6 +158,32 @@ export default function (ctx, sdk) {
         const row = el('div', { class: 'studio-model-field studio-image-model-field' })
         row.append(el('span', {}, modelLabel), select)
         body.append(row)
+        const entry = provider.models.find(item => item.id === selected)
+        const names = { '': '服务端默认', auto: '自动', low: '低', medium: '中', high: '高', xhigh: '超高（XHigh）', max: '最高（Max）' }
+        for (const [parameter, label, options, defaultValue] of [
+          ['quality', '图片画质', entry?.quality?.options, entry?.quality?.default],
+          ['complexity', '图片推理强度', entry?.complexity?.length ? ['', ...entry.complexity] : null, ''],
+        ]) {
+          if (!options?.length) continue
+          const key = modelKey(provider.id, selected), field = el('select', { 'aria-label': label })
+          field.append(...options.map(value => el('option', { value }, names[value] ?? value)))
+          const saved = node.modelParameters?.[key]?.[parameter]
+          field.value = options.includes(saved) ? saved : defaultValue
+          field.onchange = safe(async () => {
+            const value = field.value
+            await flush()
+            const parameters = { ...(s.board().nodes.find(item => item.id === node.id)?.modelParameters || {}) }
+            const values = { ...parameters[key] }
+            if (value !== defaultValue && options.includes(value)) values[parameter] = value
+            else delete values[parameter]
+            if (Object.keys(values).length) parameters[key] = values
+            else delete parameters[key]
+            await edit([{ type: 'update', id: node.id, patch: { provider: provider.id, model: selected, modelParameters: parameters } }])
+          })
+          const row = el('div', { class: 'studio-model-field studio-image-model-field' })
+          row.append(el('span', {}, label), field)
+          body.append(row)
+        }
       }
       const promptLabel = el('div', { class: 'studio-prompt-label' }, '提示词' + (model?.fields.find(item => item.path === '/prompt')?.required ? ' *' : ''))
       const promptHistory = button('历史 / 收藏', () => library.prompts(node)); promptHistory.setAttribute('aria-label', '提示词历史与收藏'); promptLabel.append(promptHistory)
@@ -188,7 +215,7 @@ export default function (ctx, sdk) {
       }
       body.append(references(node, provider, model))
       const inputs = layout.texts(node)
-      const jobs = (s.state.jobs || []).filter(j => j.boardId === s.boardId && j.nodeId === node.id), job = jobs.at(-1), busy = ['queued', 'running'].includes(job?.status), unresolved = ['paused', 'uncertain'].includes(job?.status)
+      const jobs = s.jobsFor(node.id), job = jobs.at(-1), busy = ['queued', 'running'].includes(job?.status), unresolved = ['paused', 'uncertain'].includes(job?.status)
       const jobProvider = providers.find(item => item.id === job?.provider)
       const run = button('✦ 生成' + (model?.outputKind === 'video' ? '视频' : '图片'), () => s.execute('generate', { nodeId: node.id }), 'studio-primary')
       run.classList.add('studio-generate-run')

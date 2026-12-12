@@ -1,6 +1,7 @@
 import { createRegistry } from './registry.js'
 import { mediaKind, mediaUrl, uploadMedia } from './media-client.js'
 import { createEditQueue } from './edit-queue.js'
+import { readChanges } from './client-sync.js'
 
 export async function createSession(ctx, sdk) {
   const api = (path, body) => sdk.request('/api/studio' + path, body === undefined ? 'GET' : 'POST', body)
@@ -12,6 +13,18 @@ export async function createSession(ctx, sdk) {
   const equal = (left, right) => JSON.stringify(left) === JSON.stringify(right)
   let state = await api(''), boardId = sdk.storage.local.getItem('board'), stopped = false, held = false, editing = false, draftTimer, polling = false, epoch = 0, flushing, preparing = false
   const board = () => state.boards.find(b => b.id === boardId) || state.boards[0]
+  let indexedJobs
+  const byId = new Map(), bySource = new Map()
+  function indexJobs() {
+    if (indexedJobs === state.jobs) return
+    indexedJobs = state.jobs; byId.clear(); bySource.clear()
+    for (const job of indexedJobs || []) {
+      byId.set(job.id, job)
+      const source = job.boardId + ':' + job.nodeId
+      if (!bySource.has(source)) bySource.set(source, [])
+      bySource.get(source).push(job)
+    }
+  }
   boardId = board().id
   const viewportKey = id => 'viewport:' + id
   function savedViewport(id) {
@@ -37,7 +50,7 @@ export async function createSession(ctx, sdk) {
     if (drafts.size) sdk.storage.local.setItem('drafts', JSON.stringify({ boardId, drafts: [...drafts] }))
     else sdk.storage.local.removeItem('drafts')
   }
-  async function refresh({ fresh = false } = {}) {
+  async function refresh({ fresh = false, reset = false } = {}) {
     if (polling) { await polling; if (!fresh) return }
     if (stopped || (document.hidden && !fresh) || view.dragging() || drafts.size || edits.dirty) return
     const stamp = epoch
@@ -45,7 +58,7 @@ export async function createSession(ctx, sdk) {
       const summary = fresh ? null : await api('/summary')
       if (stopped || stamp !== epoch || view.dragging() || drafts.size || edits.dirty) return
       if (!fresh && summary.revision === state.stateRevision) return
-      const next = await api('')
+      const next = reset ? await api('') : await readChanges(api, state)
       if (stopped || stamp !== epoch || view.dragging() || drafts.size || edits.dirty) return
       const changed = next.stateRevision !== state.stateRevision
       // The epoch check protects concurrent imports; this snapshot also removes
@@ -89,7 +102,7 @@ export async function createSession(ctx, sdk) {
     const entries = [...drafts].map(([id, entry]) => [id, structuredClone(entry)])
     await edits.flush()
     const knownAssets = new Set(Object.keys(state.assets))
-    const latest = await api('')
+    const latest = await readChanges(api, state)
     const current = latest.boards.find(b => b.id === boardId)
     for (const [id, entry] of entries) {
       const node = id === titleDraftId ? current : current?.nodes.find(n => n.id === id)
@@ -128,7 +141,7 @@ export async function createSession(ctx, sdk) {
   }
 
   const imageUrl = (id, thumb = true) => '/api/studio/images/' + id + '.' + (thumb === 'small' ? 'small.webp' : thumb ? 'webp' : 'png')
-  function rememberAsset(asset) { epoch++; state.assets[asset.id] = asset; render(); return asset }
+  function rememberAsset(asset, { repaint = true } = {}) { epoch++; state.assets[asset.id] = asset; if (repaint) render(); return asset }
   async function importImage(input) { return rememberAsset(await api('/import', input)) }
   async function saveViewport() {
     if (stopped || held) return
@@ -153,6 +166,8 @@ export async function createSession(ctx, sdk) {
   ctx.effect(() => () => { stopped = true; edits.stop(); clearTimeout(draftTimer); clearInterval(timer) })
   return {
     get state() { return state }, get boardId() { return boardId }, get stopped() { return stopped }, get held() { return held },
+    job(id) { indexJobs(); return byId.get(id) },
+    jobsFor(nodeId) { indexJobs(); return bySource.get(boardId + ':' + nodeId) || [] },
     get editing() { return editing }, set editing(value) { editing = value },
     get viewport() { return viewport }, set viewport(value) { viewport = value },
     get renderedTitle() { return renderedTitle }, set renderedTitle(value) { renderedTitle = value },
@@ -162,7 +177,7 @@ export async function createSession(ctx, sdk) {
     retrySave: async () => { await edits.retry(); await flush(); await refresh({ fresh: true }) },
     exportPending: () => ({ ...edits.snapshot(), drafts: [...drafts], boardId }),
     uploadMedia: (file, signal = sdk.signal, progress) => uploadMedia(file, api, signal, progress),
-    async discardDrafts() { clearTimeout(draftTimer); await edits.discard(); drafts.clear(); rememberDrafts(); editing = false; epoch++; await refresh({ fresh: true }); render() },
+    async discardDrafts() { clearTimeout(draftTimer); await edits.discard(); drafts.clear(); rememberDrafts(); editing = false; epoch++; await refresh({ fresh: true, reset: true }); render() },
   attachView(owner, next) {
       return owner.effect(() => { view = next; view.status?.(status); return () => { if (view === next) { view = fallbackView; editing = false } } })
     },

@@ -4,10 +4,10 @@ const assetIdPattern = /^[a-f0-9-]{36}$/
 export function createAssetFavorites(documents) {
   const records = documents.records('asset-favorites')
   function read() {
-    const assets = documents.read().assets, seen = new Set(), assetIds = []
+    const seen = new Set(), assetIds = []
     for (const record of records.read()) {
       const assetId = record?.assetId
-      if (!assetIdPattern.test(assetId || '') || !assets[assetId] || seen.has(assetId)) continue
+      if (!assetIdPattern.test(assetId || '') || seen.has(assetId) || !documents.asset(assetId)) continue
       seen.add(assetId); assetIds.push(assetId)
     }
     return { assetIds }
@@ -16,7 +16,7 @@ export function createAssetFavorites(documents) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid('收藏请求无效')
     if (typeof input.assetId !== 'string' || !assetIdPattern.test(input.assetId)) throw invalid('素材无效')
     if (typeof input.favorite !== 'boolean') throw invalid('收藏状态无效')
-    if (!documents.read().assets[input.assetId]) throw invalid('素材不存在')
+    if (!documents.asset(input.assetId)) throw invalid('素材不存在')
     await records.change(tx => {
       const index = tx.records.findIndex(record => record?.assetId === input.assetId)
       if (input.favorite) {

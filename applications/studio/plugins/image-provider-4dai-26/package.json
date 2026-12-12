@@ -1,0 +1,24 @@
+{
+  "name": "@cordis-studio/image-provider-4dai-26",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": { "undici": "8.11.2" },
+  "cordis": {
+    "schemaVersion": 1,
+    "id": "image-provider-4dai-26",
+    "name": "4dai 2.6 图片",
+    "description": "使用独立 Key 的 4dai GPT Image 2.6 Sunburst 渠道",
+    "defaultEnabled": true,
+    "order": 16,
+    "requires": { "server": ["http", "imageGeneration"], "client": ["canvasUI", "canvasSession"] },
+    "provides": { "server": [], "client": [] },
+    "build": [
+      { "type": "bundle", "input": "server.js", "output": "server.js", "platform": "node" },
+      { "type": "bundle", "input": "client.js", "output": "client.js", "platform": "browser" }
+    ],
+    "server": { "entry": "server.js", "export": "default" },
+    "client": "client.js",
+    "public": ["client.js"]
+  }
+}

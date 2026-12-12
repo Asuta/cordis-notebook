@@ -48,8 +48,8 @@ export default function (ctx, sdk) {
     }
     container.replaceChildren()
   }
-  const mediaRenderKey = node => [s.state.assets[node.assetId], !node.assetId ? [(s.state.jobs || []).find(job => job.id === node.jobId), s.state.providers, s.actions.list().map(action => action.id)] : null, view.isOverview()]
-  const overviewMediaKey = node => [s.state.assets[node.assetId], (s.state.jobs || []).find(job => job.id === node.jobId)?.status, Boolean(s.actions.get('generate'))]
+  const mediaRenderKey = node => [s.state.assets[node.assetId], !node.assetId ? [s.job(node.jobId), s.state.providers, s.actions.list().map(action => action.id)] : null, view.isOverview()]
+  const overviewMediaKey = node => [s.state.assets[node.assetId], s.job(node.jobId)?.status, Boolean(s.actions.get('generate'))]
   const MEDIA_BORDER = 4, MEDIA_LAYOUT_FIELDS = ['frameWidth', 'frameHeight', 'mediaWidth'], RESIZE_DIRECTIONS = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']
   let mediaResize = null, mediaResizeDrag = null, opacityPanel = null, opacityState = null, opacityCleanup = null
   const normalizeOpacity = node => Number.isFinite(node.opacity) ? Math.max(0, Math.min(1, node.opacity)) : 1
@@ -357,10 +357,10 @@ export default function (ctx, sdk) {
       { id: 'media-reset', label: '重置显示', title: '恢复默认缩放、显示框和透明度', disabled: !hasCustomMediaDisplay(node), run: () => resetMediaDisplay(node) },
     ]
   }
-  async function storeAsset(file, targetBoard = s.boardId) {
+  async function storeAsset(file, targetBoard = s.boardId, options = {}) {
     const uploaded = await uploadMedia(file, sdk.signal)
     if (sdk.signal?.aborted) throw Error('图片卡片插件已停止')
-    return { targetBoard, asset: rememberAsset(uploaded) }
+    return { targetBoard, asset: rememberAsset(uploaded, options) }
   }
   async function upload(file, extra = {}) {
     const { targetBoard, asset } = await storeAsset(file)

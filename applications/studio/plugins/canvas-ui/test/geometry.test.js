@@ -1,6 +1,18 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cardBounds, fitView, arrangeGrid, layoutGraph, moveDelta, overlayPosition } from '../geometry.js'
+import { cardBounds, fitView, arrangeGrid, layoutGraph, moveDelta, overlayPosition, selectionIndex } from '../geometry.js'
+
+test('框选反向拖动命中跨格和超大卡片，重复查询不再测量', () => {
+  let measured = 0
+  const query = selectionIndex([
+    { id: 'a', x: -550, y: -120, width: 100, height: 140 },
+    { id: 'b', x: 0, y: 0, width: 300, height: 100 },
+    { id: 'large', x: -500, y: -500, width: 20000, height: 20000 },
+  ], node => { measured++; return node })
+  assert.deepEqual(query({ x: -420, y: -10 }, { x: -450, y: -60 }), new Set(['a', 'large']))
+  assert.deepEqual(query({ x: -99999, y: -99999 }, { x: 99999, y: 99999 }), new Set(['a', 'b', 'large']))
+  assert.equal(measured, 3)
+})
 
 const size = n => ({ width: 288, height: n.type === 'generator' ? 420 : 230 })
 test('灵感卡片按近方形网格排列，保留输入内容和原对象', () => {

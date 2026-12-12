@@ -16,7 +16,7 @@ WaveSpeed 使用 provider="wavespeed"、model=完整模型 ID。先在 studio_re
 
 卡片内参考用 references=[{id,assetId}]，连线参考来自 image/video 卡片。referenceOrder=["direct:参考id","edge:连线id"] 共同排序两种来源；未列出的素材会按初始顺序追加。按 model.mediaFields 的 path 写入 referenceBindings["wavespeed:完整模型ID"]，例如 {"edge:连线id":"/start_image","direct:参考id":"/end_image"}。只有一个匹配输入位置时可自动分配；有首尾帧、蒙版等多个位置时必须明确绑定。每份素材都要被模型使用，超限或不支持时先调整，不能静默丢弃参考。
 
-studio_generate 只启动指定节点，立即返回任务 ID；queued/running 不是成功。用 studio_jobs 查询状态，不要因等待而再次提交。图片、视频及多份输出自动保存为独立结果卡片，重新生成保留旧结果。任务固定保存服务、模型、实际参数、参考顺序、绑定和远端任务 ID。并发 2 项，最多 20 项未结束任务。
+studio_generate 只启动指定节点，立即返回任务 ID；queued/running 不是成功。用 studio_jobs 查询状态，不要因等待而再次提交。图片、视频及多份输出自动保存为独立结果卡片，重新生成保留旧结果。任务固定保存服务、模型、实际参数、参考顺序、绑定和远端任务 ID。已接收任务并行启动，不等待其他生成结束；最多 20 项未结束任务，上游仍可能排队或限流。
 
 只有用户明确要求生成时才调用，改文字、连线不代表发起生成。WaveSpeed 的 studio_cancel 暂停本地查询，远端可能仍生成并计费；paused 且有 remote.taskId 时通过 studio_action resume{jobId} 继续查询同一任务，不重新 POST。应用或服务重启后会恢复之前未结束且有 ID 的查询，账户必须与原任务一致。uncertain 表示 POST 已发出但没有确认 ID，必须先核对远端记录，不能自动重试；确认后才可用 detach{jobId} 结束本地跟踪再生成。Pixel 中断后不会自动重试。验收用隔离数据和模拟接口；未经用户授权不做真实付费生成。
 

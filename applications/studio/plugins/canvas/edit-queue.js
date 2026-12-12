@@ -1,5 +1,6 @@
 import { applyOperations } from './model.js'
 import { rebaseOperations } from './rebase.js'
+import { acknowledge, readChanges } from './client-sync.js'
 
 const STORAGE = 'canvas-pending-edits-v1'
 const copy = value => structuredClone(value)
@@ -124,7 +125,7 @@ export function createEditQueue({ state, api, storage, undo, redo, changed, repo
   }
   async function rebase(entry, conflict) {
     const knownAssets = new Set(Object.keys(state().assets))
-    const latest = await request('')
+    const latest = await readChanges(request, state(), entry.boardId)
     if (stopped || discarding) return false
     // A pointer gesture mutates a temporary board. Never replace that preview.
     if (rebaseBusy()) throw Object.assign(Error('等待当前操作结束后恢复保存'), { autoRetry: true, retryDelay: 200 })
@@ -202,10 +203,12 @@ export function createEditQueue({ state, api, storage, undo, redo, changed, repo
           // Only merge resolver output for nodes that have not changed since send.
           // Never replace coordinates: a pointer gesture may be in progress.
           const live = state().boards.find(board => board.id === entry.boardId)
+          acknowledge(state(), response)
           let resolvedChanged = false
           if (live && live.revision === response.board.revision) {
+            const canonicalNodes = new Map(response.board.nodes.map(node => [node.id, node]))
             for (const node of live.nodes) {
-              const canonical = response.board.nodes.find(item => item.id === node.id)
+              const canonical = canonicalNodes.get(node.id)
               if (!canonical || JSON.stringify(node.resolvedOutput) === JSON.stringify(canonical.resolvedOutput)) continue
               if (canonical.resolvedOutput) node.resolvedOutput = copy(canonical.resolvedOutput); else delete node.resolvedOutput
               resolvedChanged = true

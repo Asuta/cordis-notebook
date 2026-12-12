@@ -1,25 +1,32 @@
-import { createConfig, models } from './config.js'
+import { createConfig, modelInfo } from './config.js'
+import { channels, configPath } from './channels.js'
 import { create4dai } from './transport.js'
 
 export default async function (ctx, settings, runtime) {
-  const config = await createConfig(runtime.dataDir, { writeSnapshot: runtime.writeSnapshot })
   const transport = create4dai()
-  const capabilities = { ratios: ['auto', '1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3'], resolutions: ['1k', '2k', '4k'], referenceImages: true }
   ctx.effect(() => () => transport.close())
-  ctx.imageGeneration.register(ctx, {
-    id: 'four-dai', label: '4dai · GPT Image', public: () => ({ ...config.public(), ...capabilities }),
-    prepare(input) {
-      if (!input.prompt.trim()) throw Error('请填写提示词')
-      if (input.assetIds.length > 10) throw Error('4dai 每次最多使用 10 张参考图')
-      if (input.references?.some(ref => ref.kind !== 'image')) throw Error('4dai 仅支持图片参考，请移除或断开视频')
-      if (!capabilities.ratios.includes(input.ratio) || !capabilities.resolutions.includes(input.resolution)) throw Error('4dai 不支持此图片比例或分辨率')
-      const snapshot = config.private()
-      if (!snapshot.apiKey) throw Error('请先配置 4dai API Key')
-      const model = input.model || snapshot.model
-      if (!models.some(item => item.id === model)) throw Error('请选择支持的 4dai GPT Image 模型')
-      const selected = { ...snapshot, model }
-      return { model, generate: (images, signal) => transport.generate(input, selected, images, signal) }
-    },
-  })
-  ctx.http.route(ctx, 'POST', /^\/api\/studio\/four-dai\/config$/, async ({ req }) => config.save(await ctx.http.body(req)))
+  for (const channel of channels) {
+    const { id, label, settingsLabel } = channel
+    const config = await createConfig(runtime.dataDir, { channel, writeSnapshot: runtime.writeSnapshot })
+    ctx.imageGeneration.register(ctx, {
+      id, label, public: config.public,
+      prepare(input) {
+        if (!input.prompt.trim()) throw Error('请填写提示词')
+        if (input.assetIds.length > 10) throw Error(settingsLabel + ' 每次最多使用 10 张参考图')
+        if (input.references?.some(ref => ref.kind !== 'image')) throw Error(settingsLabel + ' 仅支持图片参考，请移除或断开视频')
+        const { ratios, resolutions } = config.public()
+        if (!ratios.includes(input.ratio) || !resolutions.includes(input.resolution)) throw Error(settingsLabel + ' 不支持此图片比例或分辨率')
+        const snapshot = config.private(), model = input.model || snapshot.model
+        if (!snapshot.apiKey) throw Error('请先配置 ' + settingsLabel + ' API Key')
+        const entry = modelInfo(model, channel)
+        if (!entry) throw Error('请选择支持的 ' + settingsLabel + ' 模型')
+        const complexity = input.parameters?.complexity
+        if (entry.complexity && complexity !== undefined && !entry.complexity.includes(complexity)) throw Error('请选择可用的图片推理强度')
+        const quality = input.parameters?.quality
+        if (entry.quality && quality !== undefined && !entry.quality.options.includes(quality)) throw Error('请选择可用的图片画质')
+        return { model, generate: (images, signal) => transport.generate(input, { ...snapshot, model }, images, signal, channel) }
+      },
+    })
+    ctx.http.route(ctx, 'POST', new RegExp('^' + configPath(channel) + '$'), async ({ req }) => config.save(await ctx.http.body(req)))
+  }
 }

@@ -1,4 +1,4 @@
-import { imageSize, models } from './config.js'
+import { imageSize, modelInfo } from './config.js'
 
 const undici = await import('undici').catch(() => ({}))
 const fetchRequest = undici.fetch || globalThis.fetch
@@ -33,40 +33,60 @@ function imageResult(payload) {
   if (source) return source
   throw Error('4dai 没有返回图片数据')
 }
+function dataUrl(bytes) {
+  return 'data:' + imageMime(bytes) + ';base64,' + bytes.toString('base64')
+}
+function chatResult(payload) {
+  const message = payload?.choices?.[0]?.message
+  const serialized = JSON.stringify(message?.content ?? message ?? payload)
+  const inline = serialized.match(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+/i)
+  if (inline) return Buffer.from(inline[0].slice(inline[0].indexOf(',') + 1), 'base64')
+  const images = message?.images || payload?.images
+  const first = Array.isArray(images) ? images[0] : undefined
+  const source = typeof first === 'string' ? first : first?.url || first?.image_url?.url
+  if (source?.startsWith('data:image/')) return Buffer.from(source.slice(source.indexOf(',') + 1), 'base64')
+  if (source) return source
+  throw Error('4dai 没有返回图片数据')
+}
 
 export function create4dai({ request = fetchRequest, dispatcher = createDispatcher(), timeoutMs = 600000 } = {}) {
   return {
-    async generate(input, config, images, signal) {
+    async generate(input, config, images, signal, channel) {
       if (!config.apiKey) throw Error('请先在 4dai 设置中配置 API Key')
-      if (!models.some(item => item.id === config.model)) throw Error('请选择支持的 GPT Image 模型')
+      const entry = modelInfo(config.model, channel)
+      if (!entry) throw Error('请选择支持的 4dai 模型')
       if (images.length > 10) throw Error('4dai 每次最多使用 10 张参考图')
       const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+      const authorization = { Authorization: 'Bearer ' + config.apiKey }
       const automaticRatio = input.ratio === 'auto'
-      const fields = { model: config.model, prompt: input.prompt, n: 1, quality: 'high', response_format: 'b64_json', ...(automaticRatio ? {} : { size: imageSize(input.ratio, input.resolution) }) }
-      const headers = { Authorization: 'Bearer ' + config.apiKey }
-      let endpoint, body
-      if (images.length) {
-        endpoint = '/v1/images/edits'
-        body = new MultipartFormData()
-        for (const [name, value] of Object.entries(fields)) body.set(name, String(value))
-        images.forEach((bytes, index) => {
-          const mime = imageMime(bytes), extension = mime.slice('image/'.length)
-          body.append('image[]', new Blob([bytes], { type: mime }), 'reference-' + (index + 1) + '.' + extension)
-        })
-      } else {
-        endpoint = '/v1/images/generations'
-        headers['Content-Type'] = 'application/json'
-        body = JSON.stringify(fields)
-      }
-      let stage = images.length ? '参考图编辑请求' : '文生图请求'
+      const { complexity, quality } = input.parameters || {}
+      const renderQuality = entry.quality?.options.includes(quality) ? quality : entry.quality?.default || 'high'
+      const fields = { model: config.model, prompt: input.prompt, n: 1, quality: renderQuality, response_format: 'b64_json', ...(automaticRatio ? {} : { size: imageSize(input.ratio, input.resolution) }), ...(entry.complexity?.includes(complexity) ? { complexity } : {}) }
+      let stage = entry.api === 'chat' ? 'Gemini 图片请求' : images.length ? '参考图编辑请求' : '文生图请求'
       try {
-        const response = await request(config.baseUrl + endpoint, { method: 'POST', headers, body, signal: combined, dispatcher, redirect: 'error' })
+        let response
+        if (entry.api === 'chat') {
+          const prompt = automaticRatio || !input.ratio ? input.prompt : input.prompt + '\n\n画面比例：' + input.ratio
+          const content = [{ type: 'text', text: prompt }]
+          for (const bytes of images) content.push({ type: 'image_url', image_url: { url: dataUrl(bytes) } })
+          response = await request(config.baseUrl + '/v1/chat/completions', { method: 'POST', headers: { ...authorization, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: config.model, messages: [{ role: 'user', content }], stream: false }), signal: combined, dispatcher, redirect: 'error' })
+        } else if (images.length) {
+          const body = new MultipartFormData()
+          for (const [name, value] of Object.entries(fields)) body.set(name, String(value))
+          images.forEach((bytes, index) => {
+            const mime = imageMime(bytes), extension = mime.slice('image/'.length)
+            body.append('image[]', new Blob([bytes], { type: mime }), 'reference-' + (index + 1) + '.' + extension)
+          })
+          response = await request(config.baseUrl + '/v1/images/edits', { method: 'POST', headers: authorization, body, signal: combined, dispatcher, redirect: 'error' })
+        } else {
+          response = await request(config.baseUrl + '/v1/images/generations', { method: 'POST', headers: { ...authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(fields), signal: combined, dispatcher, redirect: 'error' })
+        }
         stage = '读取生成结果'
         const bytes = await readBytes(response)
         let payload
         try { payload = JSON.parse(bytes.toString()) } catch { throw Error('4dai 返回无效响应（HTTP ' + response.status + '）') }
         if (!response.ok) throw Error('4dai HTTP ' + response.status + '：' + safeError(payload?.error?.message || payload?.message, config.apiKey))
-        const result = imageResult(payload)
+        const result = entry.api === 'chat' ? chatResult(payload) : imageResult(payload)
         if (Buffer.isBuffer(result)) return result
         const url = new URL(result)
         if (url.protocol !== 'https:' || url.username || url.password) throw Error('4dai 返回了无效图片地址')

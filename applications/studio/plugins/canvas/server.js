@@ -6,7 +6,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
 import { installMediaRoutes } from './media-server.js'
 import { copySelection } from './copy.js'
-import { clientStateRevision, serializeClientBoard, serializeClientState } from './client-state.js'
+import { clientStateRevision, clientVersion, serializeChanges, serializeClientBoard, serializeClientState } from './client-state.js'
 
 async function uploadBody(req) {
   const chunks = []; let size = 0
@@ -17,10 +17,14 @@ export default async function (ctx, settings, runtime) {
   const store = await createStore(runtime.dataDir, runtime.writeSnapshot), snapshots = createRegistry(), changes = new Set()
   const service = Object.assign(new Service(ctx, 'canvasDocuments'), {
     types: store.types, snapshots,
-    read: store.read, addBoard: store.addBoard, addImage: store.addImage, image: store.image, addVideo: store.addVideo, media: store.media,
-    records: store.records, purgeAssets: store.purgeAssets,
+    read: store.read, asset: store.asset, assets: store.assets, addBoard: store.addBoard, addImage: store.addImage, image: store.image, addVideo: store.addVideo, media: store.media,
+    job: store.job, jobsByStatus: store.jobsByStatus, records: store.records, purgeAssets: store.purgeAssets,
     observe(owner, fn) { return owner.effect(() => { changes.add(fn); return () => changes.delete(fn) }) },
-    async edit(...args) { const result = await store.edit(...args); if (!result.replayed) for (const fn of changes) await fn(result.board); return result },
+    async edit(...args) {
+      const result = await store.edit(...args)
+      if (!result.replayed) for (const fn of changes) await fn(result.board, args[2])
+      return result
+    },
     async legacyPixelConfig() {
       try { return JSON.parse(await readFile(join(runtime.dataDir, 'pixel-private.json'), 'utf8')) }
       catch (error) { if (error.code === 'ENOENT') return null; throw error }
@@ -31,17 +35,18 @@ export default async function (ctx, settings, runtime) {
   const route = (method, pattern, handler) => ctx.http.route(ctx, method, pattern, handler)
   route('GET', /^\/api\/studio$/, () => serializeClientState(store, snapshots))
   route('GET', /^\/api\/studio\/summary$/, () => ({ revision: clientStateRevision(store, snapshots) }))
+  route('POST', /^\/api\/studio\/sync$/, async ({ req }) => serializeChanges(store, snapshots, await ctx.http.body(req)))
   route('POST', /^\/api\/studio\/boards$/, async ({ req }) => serializeClientBoard(await store.addBoard((await ctx.http.body(req)).title), store.types))
   route('POST', /^\/api\/studio\/boards\/([\w-]{1,80})\/copy$/, async ({ match }) => serializeClientBoard(await store.duplicateBoard(match[1]), store.types))
   route('POST', /^\/api\/studio\/edit$/, async ({ req }) => {
     const input = await ctx.http.body(req)
     const result = await service.edit(input.boardId, input.revision, input.operations, input.requestId)
-    return { ...result, board: serializeClientBoard(result.board, store.types) }
+    return { ...result, ...(result.cursor && clientVersion(store, snapshots, result.cursor)), board: serializeClientBoard(result.board, store.types) }
   })
   route('POST', /^\/api\/studio\/copy$/, async ({ req }) => {
-    const input = await ctx.http.body(req), state = store.read(), board = state.boards.find(board => board.id === input.boardId)
+    const input = await ctx.http.body(req), board = store.board(input.boardId)
     if (!board || board.revision !== input.revision) throw Object.assign(Error('画布已变化，请重新读取后复制'), { status: 409 })
-    return copySelection(board, input.nodeIds, store.types, state.assets)
+    return copySelection(board, input.nodeIds, store.types, store.assets())
   })
   route('POST', /^\/api\/studio\/upload$/, async ({ req }) => {
     const input = await uploadBody(req)
@@ -56,7 +61,7 @@ export default async function (ctx, settings, runtime) {
     if (!info.isFile() || info.size > (video ? 200 : 20) * 1024 * 1024) invalid(video ? '请提供小于 200 MB 的视频文件' : '请提供小于 20 MB 的图片文件')
     return (video ? store.addVideo : store.addImage)(await readFile(path), basename(path))
   })
-  route('GET', /^\/api\/studio\/inspect\/([a-f0-9-]{36})$/, async ({ match }) => ({ asset: store.read().assets[match[1]],
+  route('GET', /^\/api\/studio\/inspect\/([a-f0-9-]{36})$/, async ({ match }) => ({ asset: store.asset(match[1]),
     image: { type: 'image', mimeType: 'image/webp', data: (await store.image(match[1], true)).toString('base64') } }))
   route('GET', /^\/api\/studio\/images\/([a-f0-9-]{36})\.(png|webp)$/, async ({ res, match }) => {
     const bytes = await store.image(match[1], match[2] === 'webp')

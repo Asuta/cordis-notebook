@@ -44,7 +44,7 @@ export async function installMediaRoutes(ctx, store) {
     } finally { item.busy = false }
   })
   const serve = async ({ req, res, match }) => {
-    const asset = store.read().assets[match[1]]
+    const asset = store.asset(match[1])
     if (asset?.kind !== 'video') throw Object.assign(Error('视频不存在'), { status: 404 })
     const file = store.mediaFile(asset.id), { size } = await stat(file.path), range = req.headers.range
     let start = 0, end = size - 1, status = 200

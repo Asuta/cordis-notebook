@@ -3,6 +3,10 @@
 .asset-browser *{box-sizing:border-box}
 .asset-browser [hidden]{display:none!important}
 .asset-sidebar{flex:1;background:transparent;overflow:hidden}
+.asset-upload-panel{position:fixed;right:20px;bottom:85px;z-index:10000;max-width:min(420px,calc(100vw - 40px));max-height:45vh;overflow:auto;display:grid;gap:8px}
+.asset-upload-task{padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--asset-card-bg);color:var(--ink);box-shadow:0 4px 20px #0003;font-size:12px;overflow-wrap:anywhere}
+.asset-upload-task progress{display:block;width:100%;margin:8px 0;accent-color:var(--accent)}
+.asset-upload-task details{margin-top:8px}
 .asset-window{position:fixed;border:1px solid var(--asset-card-border);border-radius:14px;box-shadow:0 18px 65px #0005;overflow:visible}
 .asset-window-head{height:44px;display:flex;gap:6px;align-items:center;padding:6px 12px;background:var(--asset-soft);border-radius:14px 14px 0 0;cursor:move;user-select:none;touch-action:none;flex-shrink:0}
 .asset-window-head strong{flex:1;font-size:13px}

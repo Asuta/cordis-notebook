@@ -25,7 +25,7 @@ async function fixture(t, setup) {
   })
   for (const [provider, file, value] of [
     ['image-provider-wavespeed', 'wavespeed-private.json', mock.config],
-    ['image-provider-pixel', 'pixel-private.json', { baseUrl: mock.origin, apiKey: 'mock-key', model: 'mock' }],
+    ['image-provider-pixel', 'pixel-private.json', { baseUrl: mock.origin, apiKey: 'mock-key', model: 'gpt-image-2' }],
   ]) {
     const path = join(dir, 'apps/studio/plugin-data', provider); await mkdir(path, { recursive: true }); await writeFile(join(path, file), JSON.stringify(value))
   }
@@ -254,7 +254,7 @@ test('画布浏览器：上传与连线参考共同排序、首尾帧、原任�
   assert.deepEqual(mock.errors, []); assert.deepEqual(errors, [])
 })
 
-test('画布并行浏览器：每次点击独立连线占位，排队、刷新、暂停、乱序成功与失败互不影响', { skip: !enabled, timeout: 65000 }, async t => {
+test('画布并行浏览器：三次点击直接并发生成，刷新、暂停、乱序成功与失败互不影响', { skip: !enabled, timeout: 65000 }, async t => {
   const f = await fixture(t, async ({ edit, mock }) => {
     mock.state.complete = false
     await edit([{ type: 'add', node: { id: 'g', type: 'generator', provider: 'wavespeed', model: 'mock/image', prompt: '并行任务', x: 20, y: 0 } }])
@@ -264,24 +264,24 @@ test('画布并行浏览器：每次点击独立连线占位，排队、刷新�
   await card.getByLabel('参数 steps', { exact: true }).waitFor()
   await run.click(); await run.click(); await run.click()
   let state
-  await until(async () => { state = await request(); return state.jobs.length === 3 && state.jobs.filter(job => job.remote?.taskId).length === 2 }, '连续点击没有创建独立任务', 12000)
+  await until(async () => { state = await request(); return state.jobs.length === 3 && state.jobs.every(job => job.status === 'running' && job.remote?.taskId) }, '连续点击没有并行提交三个任务', 12000)
   const [first, second, third] = state.jobs
   const resultCard = job => frame.locator('[data-node="' + job.resultNodeId + '"]')
-  assert.equal(third.status, 'queued'); assert.equal(mock.requests.filter(item => item.body).length, 2)
+  assert.equal(mock.requests.filter(item => item.body).length, 3)
   assert.equal(await run.isEnabled(), true)
   await until(async () => await frame.locator('.studio-pending-media').count() === 3)
   assert.equal(await frame.locator('.studio-result-wire').count(), 3)
-  assert.match(await resultCard(third).innerText(), /排队中/)
+  await until(async () => (await resultCard(third).innerText()).includes('正在生成图片'))
   assert.equal(await resultCard(first).locator('.studio-pending-spinner').evaluate(node => getComputedStyle(node).animationName), 'studio-pending-spin')
   await page.reload(); await ready()
   assert.equal(await frame.locator('.studio-pending-media').count(), 3)
   await frame.getByRole('button', { name: '适应画布', exact: true }).click()
   if (process.env.CORDIS_BROWSER_ARTIFACT_DIR) await page.screenshot({ path: join(resolve(process.env.CORDIS_BROWSER_ARTIFACT_DIR), 'studio-parallel-loading.png'), fullPage: true })
   await resultCard(first).getByRole('button', { name: '■ 暂停查询', exact: true }).click()
-  await until(async () => { state = await request(); return state.jobs[0].status === 'paused' && !!state.jobs[2].remote?.taskId })
-  assert.equal(state.jobs[1].status, 'running')
+  await until(async () => { state = await request(); return state.jobs[0].status === 'paused' })
+  assert.deepEqual(state.jobs.slice(1).map(job => job.status), ['running', 'running'])
   mock.tasks.get(second.remote.taskId).status = 'failed'; mock.tasks.get(second.remote.taskId).error = '这一次失败'
-  mock.tasks.get(state.jobs[2].remote.taskId).status = 'completed'
+  mock.tasks.get(third.remote.taskId).status = 'completed'
   await until(async () => { state = await request(); return state.jobs[1].status === 'failed' && state.jobs[2].status === 'succeeded' }, '独立任务未完成', 12000)
   assert.equal(state.boards[0].nodes.find(node => node.id === third.resultNodeId).assetId, state.jobs[2].assetId)
   await until(async () => (await resultCard(second).innerText()).includes('生成失败'))

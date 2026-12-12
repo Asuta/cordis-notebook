@@ -34,7 +34,7 @@ export async function createJobs(documents) {
     }
     try {
       await records.change(tx => { const current = tx.records.find(j => j.id === job.id); if (current?.status === 'queued') { current.status = 'running'; delete current.error; delete current.endedAt } })
-      if (controller.signal.aborted || !pending(read().find(j => j.id === job.id))) return
+      if (controller.signal.aborted || !pending(documents.job(job.id))) return
       const buffers = request.resuming ? [] : await Promise.all(job.input.assetIds.map(id => documents.media ? documents.media(id) : documents.image(id)))
       const result = await request.generate(buffers, controller.signal, { checkpoint, remote: job.remote })
       if (controller.signal.aborted) return
@@ -43,8 +43,8 @@ export async function createJobs(documents) {
       const assetIds = []
       for (const [index, output] of outputs.entries()) {
         if (controller.signal.aborted) return
-        const saved = read().find(j => j.id === job.id)?.resultAssetIds?.[index]
-        const asset = saved && documents.read().assets[saved] || await (output.kind === 'video' ? documents.addVideo : documents.addImage)(output.bytes, output.name || '生成 · ' + (job.input.prompt.slice(0, 32) || job.model))
+        const saved = documents.job(job.id)?.resultAssetIds?.[index]
+        const asset = saved && documents.asset(saved) || await (output.kind === 'video' ? documents.addVideo : documents.addImage)(output.bytes, output.name || '生成 · ' + (job.input.prompt.slice(0, 32) || job.model))
         assetIds.push(asset.id)
         await records.change(tx => { const current = tx.records.find(j => j.id === job.id); if (current) current.resultAssetIds = [...assetIds] })
       }
@@ -70,8 +70,8 @@ export async function createJobs(documents) {
     if (closed || pumping) return
     pumping = true
     try {
-      while (!closed && active.size < 2) {
-        const job = read().find(j => j.status === 'queued' && prepared.has(j.id) && !active.has(j.id))
+      while (!closed) {
+        const job = documents.jobsByStatus(['queued']).find(j => prepared.has(j.id) && !active.has(j.id))
         if (!job) break
         const controller = new AbortController(), entry = { controller, task: null }
         active.set(job.id, entry)
@@ -86,7 +86,7 @@ export async function createJobs(documents) {
   }
   async function resume(id) {
     if (closed) fail('生成服务已停止')
-    const job = read().find(j => j.id === id)
+    const job = documents.job(id)
     if (!job) fail('任务不存在')
     if (pending(job)) return job
     if (job.status !== 'paused' || !job.remote?.taskId) fail('此任务没有可恢复的远端 ID')
@@ -96,10 +96,10 @@ export async function createJobs(documents) {
     const request = provider.resume(structuredClone(job))
     if (!request || typeof request.generate !== 'function') fail('服务没有提供任务恢复功能')
     await records.change(tx => { const current = tx.records.find(j => j.id === id); if (current.status !== 'paused') fail('任务状态已变化'); current.status = 'queued'; current.autoResume = false; delete current.error })
-    prepared.set(id, { ...request, resuming: true }); void pump().catch(() => {}); return read().find(j => j.id === id)
+    prepared.set(id, { ...request, resuming: true }); void pump().catch(() => {}); return documents.job(id)
   }
   async function recover(providerId) {
-    for (const job of read()) if (job.provider === providerId && job.status === 'paused' && job.autoResume) {
+    for (const job of documents.jobsByStatus(['paused'])) if (job.provider === providerId && job.status === 'paused' && job.autoResume) {
       try { await resume(job.id) } catch (error) { await records.change(tx => { const current = tx.records.find(j => j.id === job.id); if (current?.status === 'paused') current.error = '等待恢复查询 · ' + error.message }) }
     }
   }
@@ -112,7 +112,7 @@ export async function createJobs(documents) {
         providers.set(provider.id, provider); void recover(provider.id).catch(() => {})
         return async () => {
           if (providers.get(provider.id) === provider) providers.delete(provider.id)
-          const targets = read().filter(j => j.provider === provider.id && pending(j)), tasks = targets.map(j => active.get(j.id)?.task)
+          const targets = documents.jobsByStatus(['queued', 'running']).filter(j => j.provider === provider.id), tasks = targets.map(j => active.get(j.id)?.task)
           await Promise.all(targets.map(j => cancel(j.id, '图片服务已停用或更新，生成被中断', true)))
           await Promise.allSettled(tasks)
         }
@@ -134,7 +134,7 @@ export async function createJobs(documents) {
         const provider = node?.provider ? providers.get(node.provider) : sortedProviders()[0]
         if (!provider) fail('图片服务不可用，请启用对应插件')
         selectedProvider = provider
-        const assets = documents.read().assets
+        const assets = documents.assets()
         const snapshot = generationInput(board, input.nodeId, documents.types, assets, { allowEmptyPrompt: !!provider.public().modelCatalog, providerId: provider.id })
         const cardSnapshot = snapshotGenerator(node, { board, types: documents.types, assets })
         request = provider.prepare(structuredClone(snapshot))
@@ -146,7 +146,7 @@ export async function createJobs(documents) {
         tx.records.push(job); return job
       })
       if (request) {
-        if (closed || providers.get(job.provider) !== selectedProvider || !pending(read().find(j => j.id === job.id))) { await cancel(job.id); return read().find(j => j.id === job.id) }
+        if (closed || providers.get(job.provider) !== selectedProvider || !pending(documents.job(job.id))) { await cancel(job.id); return documents.job(job.id) }
         prepared.set(job.id, request); void pump().catch(() => {})
       }
       return job
@@ -156,7 +156,14 @@ export async function createJobs(documents) {
       await cancel(id)
       await records.change(tx => { const job = tx.records.find(j => j.id === id); if (['paused', 'uncertain'].includes(job.status)) { job.status = 'detached'; job.autoResume = false; job.error = '已结束本地跟踪，远端任务可能仍在运行' } })
     },
-    async boardChanged(board) { for (const job of read()) if (job.boardId === board.id && unresolved(job) && (!board.nodes.some(n => n.id === job.nodeId) || job.resultNodeId && !board.nodes.some(n => n.id === job.resultNodeId))) { await cancel(job.id, '生成卡片或结果框已删除'); await records.change(tx => { const current = tx.records.find(j => j.id === job.id); if (current) current.autoResume = false }) } },
+    async boardChanged(board) {
+      const ids = new Set(board.nodes.map(node => node.id))
+      for (const job of documents.jobsByStatus(['queued', 'running', 'paused', 'uncertain'])) {
+        if (job.boardId !== board.id || ids.has(job.nodeId) && (!job.resultNodeId || ids.has(job.resultNodeId))) continue
+        await cancel(job.id, '生成卡片或结果框已删除')
+        await records.change(tx => { const current = tx.records.find(j => j.id === job.id); if (current) current.autoResume = false })
+      }
+    },
     close() {
       if (closing) return closing
       closed = true

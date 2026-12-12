@@ -10,7 +10,7 @@ function fakeDocuments() {
   const assets = { [first]: { id: first }, [second]: { id: second } }, saved = []
   return {
     saved,
-    read: () => ({ assets: structuredClone(assets) }),
+    asset: id => structuredClone(assets[id]),
     records() {
       return {
         read: () => structuredClone(saved),

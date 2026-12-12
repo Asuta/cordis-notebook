@@ -150,7 +150,7 @@ test('生成服务声明默认项，前后端使用稳定顺序且未指定服�
   await assert.rejects(jobs.start({ boardId, nodeId: 'offline', revision: explicit.board.revision, requestId: randomUUID() }), /图片服务不可用/)
 })
 
-test('停用提供者中断运行和排队任务；忽略取消后迟到图片，恢复不自动重试', async t => {
+test('停用提供者中断所有正在运行的任务；忽略取消后迟到图片，恢复不自动重试', async t => {
   const { store, edit, boardId, cleanup } = await setup(t), jobs = await createJobs(store), provider = owner(), releases = []
   cleanup.push(() => jobs.close())
   let calls = 0
@@ -160,7 +160,7 @@ test('停用提供者中断运行和排队任务；忽略取消后迟到图片�
   jobs.register(provider, registration)
   await edit([0, 1, 2].map(i => ({ type: 'add', node: { id: 'g' + i, type: 'generator', prompt: '测试', provider: 'slow' } })))
   for (let i = 0; i < 3; i++) await jobs.start({ boardId, nodeId: 'g' + i, revision: store.read().boards[0].revision, requestId: randomUUID() })
-  await until(() => calls === 2)
+  await until(() => calls === 3)
   await provider.dispose()
   assert.deepEqual(jobs.read().map(j => j.status), ['interrupted', 'interrupted', 'interrupted'])
   const frames = store.read().boards[0].nodes.filter(node => node.jobId)
@@ -169,17 +169,17 @@ test('停用提供者中断运行和排队任务；忽略取消后迟到图片�
   assert.equal(Object.keys(store.read().assets).length, 0)
   jobs.register(owner(), registration)
   await new Promise(resolve => setTimeout(resolve, 30))
-  assert.equal(calls, 2)
+  assert.equal(calls, 3)
 })
 
 test('Pixel 私有配置只迁移一次，旧备份保留且新配置优先', async t => {
-  const { directory } = await setup(t), legacy = { apiKey: 'legacy-secret', model: 'old-model', baseUrl: 'https://example.com' }
+  const { directory } = await setup(t), legacy = { apiKey: 'legacy-secret', model: 'gpt-image-2', baseUrl: 'https://example.com' }
   const legacyPath = join(directory, 'old-private.json'), target = join(directory, 'provider')
   await writeFile(legacyPath, JSON.stringify(legacy))
   const config = await createConfig(target, { writeSnapshot, env: {}, configPath: 'missing', legacy: async () => JSON.parse(await readFile(legacyPath, 'utf8')) })
-  await config.save({ model: 'new-model' })
+  await config.save({ model: 'gpt-image-2.5-flare' })
   const reopened = await createConfig(target, { writeSnapshot, legacy: () => { throw Error('不能再次迁移') } })
-  assert.equal(reopened.public().model, 'new-model')
+  assert.equal(reopened.public().model, 'gpt-image-2.5-flare')
   assert.equal(reopened.private().apiKey, legacy.apiKey)
   assert.doesNotMatch(JSON.stringify(reopened.public()), /legacy-secret/)
   assert.deepEqual(JSON.parse(await readFile(legacyPath, 'utf8')), legacy)

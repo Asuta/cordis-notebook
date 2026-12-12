@@ -29,7 +29,7 @@ async function setup(t, { models = {}, providers = [], systemDark = false, libra
   const ctx = { effect: fn => cleanups.push(fn()), on: (name, fn) => hooks.set(name, fn) }
   let libraryRecords = []
   const assetLibrary = createAssetLibrary({
-    read: () => ({ assets: { ...state.assets, ...ctx.canvasSession?.state.assets } }),
+    assets: () => ({ ...state.assets, ...ctx.canvasSession?.state.assets }),
     records: () => ({ read: () => structuredClone(libraryRecords), async change(fn) { const next = structuredClone(libraryRecords), result = fn({ records: next }); libraryRecords = next; return result } }),
   }, () => [...assetFavorites])
   const sdk = {
@@ -231,6 +231,87 @@ test('速登与 4dai 独立选模型，卡片切换渠道时保留兼容模型',
   assert.equal(state.boards[0].nodes.find(node => node.id === 'g1').model, models[1].id)
   assert.equal(card('g1').querySelector('[aria-label="4dai 模型"]').value, models[1].id)
   assert.equal(card('g2').querySelector('[aria-label="速登模型"]').value, models[0].id)
+})
+
+test('AI Pixel 卡片可在三个图片模型间独立选择，未选择时使用渠道默认模型', async t => {
+  const models = [
+    { id: 'gpt-image-2', label: 'GPT Image 2' },
+    { id: 'gpt-image-2.5-flare', label: 'GPT Image 2.5 Flare' },
+    { id: 'gpt-image-2.5-sunburst', label: 'GPT Image 2.5 Sunburst' },
+  ]
+  const pixel = { id: 'pixel', label: 'AI Pixel', model: models[0].id, models, hasKey: true, ratios: ['auto', '1:1'], resolutions: ['1k'] }
+  const { window, state, tools, ctx, generated } = await setup(t, { providers: [pixel] })
+  await tools.get('studio_edit')({ revision: 0, operations: [
+    { type: 'add', node: { id: 'g1', type: 'generator', provider: 'pixel', prompt: '第一张', x: 0, y: 0 } },
+    { type: 'add', node: { id: 'g2', type: 'generator', provider: 'pixel', prompt: '第二张', x: 500, y: 0 } },
+  ] })
+  const card = id => window.document.querySelector('[data-node="' + id + '"]')
+  await waitUntil(() => card('g1')?.querySelector('[aria-label="AI Pixel 模型"]') && card('g2')?.querySelector('[aria-label="AI Pixel 模型"]'))
+  const first = card('g1').querySelector('[aria-label="AI Pixel 模型"]')
+  assert.deepEqual([...first.options].map(option => option.value), models.map(model => model.id))
+  assert.equal(first.value, models[0].id, '未指定时显示渠道默认模型')
+  first.value = models[2].id; await first.onchange()
+  assert.equal(state.boards[0].nodes.find(node => node.id === 'g1').model, models[2].id)
+  assert.equal(card('g2').querySelector('[aria-label="AI Pixel 模型"]').value, models[0].id)
+  await ctx.canvasSession.execute('generate', { nodeId: 'g1' })
+  assert.equal(generated[0].nodes.find(node => node.id === 'g1').model, models[2].id)
+})
+
+test('Pixel 2 在生成卡片中是独立渠道，可切换 2.6 模型且不改变旧 Pixel 卡片', async t => {
+  const legacy = ['gpt-image-2', 'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst']
+  const expanded = [...legacy, 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst']
+  const options = ids => ids.map(id => ({ id, label: id }))
+  const common = { hasKey: true, ratios: ['auto', '1:1'], resolutions: ['1k'] }
+  const { window, state, tools, ctx, generated } = await setup(t, { providers: [
+    { ...common, id: 'pixel', label: 'AI Pixel', model: legacy[0], models: options(legacy) },
+    { ...common, id: 'pixel-2', label: 'Pixel 2', model: expanded[4], models: options(expanded) },
+  ] })
+  await tools.get('studio_edit')({ revision: 0, operations: [
+    { type: 'add', node: { id: 'old', type: 'generator', provider: 'pixel', prompt: '旧卡片', x: 0, y: 0 } },
+    { type: 'add', node: { id: 'new', type: 'generator', prompt: '新卡片', x: 500, y: 0 } },
+  ] })
+  const card = id => window.document.querySelector(`[data-node="${id}"]`)
+  await waitUntil(() => card('new')?.querySelector('.studio-provider-select'))
+  const selector = card('new').querySelector('.studio-provider-select')
+  assert.equal(selector.querySelector('option[value="pixel-2"]').textContent, 'Pixel 2')
+  selector.value = 'pixel-2'; await selector.onchange()
+  const model = card('new').querySelector('[aria-label="图片模型"]')
+  assert.deepEqual([...model.options].map(option => option.value), expanded)
+  assert.equal(model.value, 'gpt-image-2.6-sunburst')
+  model.value = 'gpt-image-2.6-flare'; await model.onchange()
+  assert.equal(state.boards[0].nodes.find(node => node.id === 'new').provider, 'pixel-2')
+  assert.equal(card('old').querySelector('[aria-label="AI Pixel 模型"]').value, legacy[0])
+  await ctx.canvasSession.execute('generate', { nodeId: 'new' })
+  const submitted = generated[0].nodes.find(node => node.id === 'new')
+  assert.equal(submitted.provider, 'pixel-2'); assert.equal(submitted.model, 'gpt-image-2.6-flare')
+})
+
+test('4dMAX 按模型保存画质和推理强度，仅对支持的模型显示', async t => {
+  const sunburst = 'gpt-image-2.6-sunburst', baseModel = 'gpt-image-2.5-flare'
+  const { window, tools, state } = await setup(t, { providers: [{
+    id: 'four-dai-max', label: '4dMAX', model: sunburst, hasKey: true, ratios: ['1:1'], resolutions: ['1k'],
+    models: [{ id: sunburst, label: sunburst, complexity: ['low', 'medium', 'high'] }, { id: baseModel, label: baseModel, quality: { options: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'], default: 'high' } }],
+  }] })
+  await tools.get('studio_edit')({ revision: 0, operations: [{ type: 'add', node: { id: 'max', type: 'generator', provider: 'four-dai-max' } }] })
+  const field = label => window.document.querySelector('[data-node="max"] [aria-label="' + label + '"]')
+  await waitUntil(() => field('图片推理强度'))
+  assert.equal(field('图片推理强度').value, '')
+  field('图片推理强度').value = 'medium'; await field('图片推理强度').onchange()
+  const key = 'four-dai-max:' + sunburst
+  const card = () => state.boards[0].nodes.find(item => item.id === 'max')
+  assert.equal(card().modelParameters[key].complexity, 'medium')
+  field('图片模型').value = baseModel; await field('图片模型').onchange()
+  assert.equal(field('图片推理强度'), null)
+  assert.equal(field('图片画质').value, 'high')
+  field('图片画质').value = 'max'; await field('图片画质').onchange()
+  assert.equal(card().modelParameters['four-dai-max:' + baseModel].quality, 'max')
+  field('图片模型').value = sunburst; await field('图片模型').onchange()
+  assert.equal(field('图片画质'), null)
+  assert.equal(field('图片推理强度').value, 'medium')
+  field('图片推理强度').value = ''; await field('图片推理强度').onchange()
+  assert.equal(card().modelParameters[key], undefined)
+  field('图片模型').value = baseModel; await field('图片模型').onchange()
+  assert.equal(field('图片画质').value, 'max')
 })
 
 test('任务占位卡通过共享动作取消，并在生成插件停用后显示不可用状态', async t => {
@@ -987,6 +1068,31 @@ test('重复重绘复用卡片、素材和连线，连续拖动合并到一帧�
   assert.equal(document.querySelector('[data-node="text"]'), text)
   assert.equal(document.querySelectorAll('.studio-wires path').length, 1)
   assert.equal(document.querySelectorAll('.studio-wires title').length, 1)
+})
+
+test('全选 101 张卡片拖动后整批撤销和重做，视口外保持裁剪且保留播放器', async t => {
+  const { window, ctx, state, editBatches } = await setup(t)
+  const s = ctx.canvasSession, view = ctx.canvasUI
+  Object.defineProperties(view.stage, { clientWidth: { value: 1200 }, clientHeight: { value: 800 } })
+  state.assets.clip = s.rememberAsset({ id: 'clip', kind: 'video', width: 320, height: 180 })
+  await s.edit([{ type: 'add', node: { id: 'v', type: 'video', assetId: 'clip', x: 0, y: 0 } }])
+  await s.edit(Array.from({ length: 100 }, (_, i) => ({ type: 'add', node: { id: 'n' + i, type: 'text', x: 10000 + i, y: 10 } })))
+  view.select(s.board().nodes.map(n => n.id))
+  const card = view.cards.querySelector('[data-node="v"]'), player = card.querySelector('video')
+  assert.ok(player)
+  assert.equal(view.cards.children.length, 1)
+  const pointer = (type, target, x) => target.dispatchEvent(new window.PointerEvent(type, { bubbles: true, pointerId: 101, button: 0, clientX: x, clientY: 100 }))
+  pointer('pointerdown', card.querySelector('.studio-card-head'), 100)
+  pointer('pointerup', window, 150)
+  await waitUntil(() => state.boards[0].nodes.at(-1).x === 10149)
+  assert.deepEqual(editBatches.at(-1).map(op => op.type), ['layout'])
+  await s.historyStep(true)
+  assert.equal(s.board().nodes.at(-1).x, 10099)
+  assert.equal(card.style.left, '0px')
+  await s.historyStep(false); await s.flush()
+  assert.equal(state.boards[0].nodes.at(-1).x, 10149)
+  assert.equal(card.style.left, '50px')
+  assert.equal(view.cards.querySelector('video'), player)
 })
 
 test('画布裁剪视口外卡片，选中卡片保留且平移后重新挂载', async t => {

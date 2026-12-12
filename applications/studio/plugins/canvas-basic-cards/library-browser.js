@@ -1,4 +1,5 @@
 import { createVideoThumbnails } from './library-thumbnails.js'
+import { uploadLibraryFiles } from './library-upload.js'
 
 const DRAG = 'application/x-cordis-library-selection'
 const SINGLE = 'application/x-cordis-studio-asset'
@@ -91,15 +92,48 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
       if (operations.length) await mutate({ type: 'batch', operations })
     } else throw Error('请放到文件夹或收藏集内')
   }
-  async function uploadFiles(files, location) {
-    const ids = []
-    try {
-      for (const file of files) ids.push((await storeAsset(file)).asset.id)
-    } finally {
-      // A failed later upload must not strand earlier successes in an unrelated folder.
-      if (ids.length && (location === 'root' || /^(folder|collection):/.test(location))) await transfer({ ids, folders: [] }, location)
-      index(); for (const browser of browsers) browser.update()
-    }
+  let uploadQueue = Promise.resolve()
+  const uploadPanel = el('div', { class: 'asset-upload-panel', 'aria-label': '素材导入进度' })
+  view.root.append(uploadPanel); cleanups.push(() => uploadPanel.remove())
+  function uploadFiles(files, location) {
+    files = [...files]
+    if (!files.length) return Promise.resolve()
+    const row = el('div', { class: 'asset-upload-task' }), label = el('span', { role: 'status' }, '等待导入 ' + files.length + ' 个文件…')
+    const meter = el('progress', { max: files.length, value: 0, 'aria-label': '素材导入进度' })
+    const close = button('关闭', () => row.remove()); close.hidden = true
+    row.append(label, meter, close); uploadPanel.append(row)
+    const task = uploadQueue.then(async () => {
+      if (stopped) return
+      let refreshTimer
+      const progress = (done, total) => {
+        if (stopped) return
+        meter.value = done; label.textContent = `正在导入素材 ${done}/${total}`
+        if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = null; if (!stopped) refresh() }, 250)
+      }
+      progress(0, files.length)
+      try {
+        const results = await uploadLibraryFiles(files, file => storeAsset(file, undefined, { repaint: false }), progress, () => stopped)
+        if (stopped) return
+        const ids = results.filter(item => item.asset).map(item => item.asset.id), failures = results.filter(item => item.error)
+        label.textContent = '已导入 ' + ids.length + '/' + files.length + '，正在整理目录…'
+        if (ids.length && (location === 'root' || /^(folder|collection):/.test(location))) await transfer({ ids, folders: [] }, location)
+        label.textContent = `导入完成：${ids.length} 成功` + (failures.length ? `，${failures.length} 失败` : '')
+        if (failures.length) {
+          const detail = el('details'), summary = el('summary', {}, '查看失败文件')
+          detail.append(summary)
+          for (const { file, error } of failures) detail.append(el('div', {}, file.name + '：' + error.message))
+          row.append(detail)
+        }
+      } catch (error) {
+        label.textContent = '导入未完成，已上传素材保留在素材库：' + error.message
+        throw error
+      } finally {
+        clearTimeout(refreshTimer); close.hidden = false
+        if (!stopped) refresh()
+      }
+    })
+    uploadQueue = task.catch(() => {})
+    return task
   }
   function chooseFiles(location) {
     const input = el('input', { type: 'file', multiple: true, accept: 'image/png,image/jpeg,image/webp,video/mp4,video/webm', hidden: true })

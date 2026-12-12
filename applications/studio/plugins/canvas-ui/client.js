@@ -1,4 +1,4 @@
-import { cardBounds, fitView, arrangeGrid, moveDelta, overlayPosition } from './geometry.js'
+import { cardBounds, fitView, arrangeGrid, moveDelta, overlayPosition, selectionIndex } from './geometry.js'
 import { arrangeCanvas, canvasLayouts } from './layouts.js'
 import { createLayoutMenu } from './layout-menu.js'
 import { createMediaViewer } from './media-viewer.js'
@@ -9,6 +9,8 @@ export default async function (ctx, sdk) {
   const edit = (operations, options = {}) => s.edit(operations, { ...options, waitForSave: false });
   const renderers = new Map(), menus = new Map(), extensions = new Map(), renderedNodes = new Map();
   const cardElements = new Map(), cardSizes = new Map(), wireElements = new Map();
+  const wiresByNode = new Map();
+  let wireSelection = new Set();
   let pointerFrame = null, pendingPointer = null, canvasWindowFrame = null, windowBounds = null, boardsSignature = '';
   let overviewEnabled = true, overviewMode = s.viewport.zoom <= 0.32;
   let stopped = false, drag = null, connecting = null, connectDrag = null, space = false, viewTimer, selectionSignature = "", editingField = null, suppressCardClick = false, renamingBoardId = null;
@@ -109,7 +111,6 @@ export default async function (ctx, sdk) {
   }
   async function historyStep(back) {
     await s.historyStep(back);
-    render();
   }
   const newBoardButton = button("＋ 新建画板", () => newBoard(), "studio-new-board")
   const sideTabs = el("div", { class: "studio-sidebar-tabs", role: "tablist", "aria-label": "侧栏页面" })
@@ -252,7 +253,10 @@ export default async function (ctx, sdk) {
     const renderer = renderers.get(node.type), estimate = renderer?.estimateSize?.(node);
     const item = cardElements.get(node.id);
     // Persisted sizes must win over absent or stale DOM, including cached measurements.
-    if (estimate && (!item || JSON.stringify(estimate) !== JSON.stringify(renderer.estimateSize(renderedNodes.get(node.id))))) return estimate;
+    if (estimate) {
+      const previous = item && renderer.estimateSize(renderedNodes.get(node.id));
+      if (estimate.width !== previous?.width || estimate.height !== previous?.height) return estimate;
+    }
     if (cardSizes.has(node.id)) return cardSizes.get(node.id);
     const size = { width: item?.offsetWidth || estimate?.width || 288, height: item?.offsetHeight || estimate?.height || node.cardHeight || (renderer?.height || 230) };
     if (item?.offsetWidth) cardSizes.set(node.id, size);
@@ -306,8 +310,7 @@ export default async function (ctx, sdk) {
   async function arrangeSelection() {
     await prepareEdit();
     const operations = arrangeGrid(selectedNodes(), cardSize);
-    if (operations.length > 100) throw Error("请每次选择不超过 100 张卡片进行排列。");
-    if (operations.length) await edit(operations);
+    if (operations.length) await edit([{ type: 'layout', nodes: operations }]);
   }
   async function arrangeNodes(nodeIds, options = {}) {
     await prepareEdit();
@@ -318,7 +321,6 @@ export default async function (ctx, sdk) {
       layout.startX = anchor.x + cardSize(anchor).width + (options.gap ?? 120); layout.startY = anchor.y;
     }
     const operations = arrangeGrid(nodes, cardSize, layout);
-    if (operations.length > 100) throw Error('请每次排列不超过 100 张卡片。');
     if (operations.length) await edit([{ type: 'layout', nodes: operations }]);
   }
   async function tidyCanvas(algorithm) {
@@ -399,7 +401,10 @@ export default async function (ctx, sdk) {
         contextTools.append(button("置于顶层", () => stackSelection("front")), button("置于底层", () => stackSelection("back")));
         contextTools.append(button("创建副本", duplicateSelection), button("删除所选", removeSelection, "studio-danger"));
       }
-      paintWires();
+      const changed = [...selected].filter(id => !wireSelection.has(id));
+      for (const id of wireSelection) if (!selected.has(id)) changed.push(id);
+      for (const wire of relatedWires(changed)) markWire(wire);
+      wireSelection = new Set(selected);
     }
     placeContextTools();
   }
@@ -414,7 +419,21 @@ export default async function (ctx, sdk) {
   function portPoint(node, side) {
     return { x: node.x + (side === "output" ? cardSize(node).width : 0), y: node.y + 40 };
   }
+  function markWire({ path, from, to }) {
+    path.classList.toggle('is-selected', selected.has(from) && selected.has(to));
+  }
+  function positionWire(path, from, to) {
+    const d = wirePath(portPoint(from, 'output'), portPoint(to, 'input'));
+    if (path.getAttribute('d') !== d) path.setAttribute('d', d);
+  }
+  function relatedWires(ids) {
+    const wires = new Set();
+    for (const id of ids) for (const wire of wiresByNode.get(id) || []) wires.add(wire);
+    return wires;
+  }
   function paintWires() {
+    wiresByNode.clear();
+    wireSelection = new Set(selected);
     const nodes = new Map(board().nodes.map(node => [node.id, node])), keep = new Set();
     function wire(key, from, to, edge) {
       if (!from || !to) return;
@@ -432,9 +451,13 @@ export default async function (ctx, sdk) {
         wireElements.set(key, path);
         svg.append(path);
       }
-      const d = wirePath(portPoint(from, 'output'), portPoint(to, 'input'));
-      if (path.getAttribute('d') !== d) path.setAttribute('d', d);
-      path.classList.toggle('is-selected', selected.has(from.id) && selected.has(to.id));
+      const entry = { from: from.id, to: to.id, path };
+      for (const id of [from.id, to.id]) {
+        if (!wiresByNode.has(id)) wiresByNode.set(id, []);
+        wiresByNode.get(id).push(entry);
+      }
+      positionWire(path, from, to);
+      markWire(entry);
     }
     for (const edge of board().edges) {
       wire('edge:' + edge.id, nodes.get(edge.from), nodes.get(edge.to), edge);
@@ -493,7 +516,6 @@ export default async function (ctx, sdk) {
     };
     const renderer = renderers.get(node.type);
     card.studioRenderer = renderer;
-    card.studioNode = JSON.stringify(node);
     head.append(el("span", { class: "studio-kind" }, renderer?.icon || "?"));
     head.append(title);
     card.append(head);
@@ -551,10 +573,11 @@ export default async function (ctx, sdk) {
   }
   function cardSignature(node, overview = false) {
     const renderer = renderers.get(node.type);
-    return JSON.stringify([node, overview ? renderer?.overviewKey?.(node, view) : renderer?.renderKey?.(node, view), overview]);
+    const { x, y, ...content } = node;
+    return JSON.stringify([content, overview ? renderer?.overviewKey?.(node, view) : renderer?.renderKey?.(node, view), overview]);
   }
   function shouldOverview(node) {
-    if (!overviewMode || selected.has(node.id) || s.drafts.has(node.id)) return false;
+    if (!overviewMode || selected.size === 1 && selected.has(node.id) || s.drafts.has(node.id)) return false;
     const card = cardElements.get(node.id), player = node.type === 'video' && card?.querySelector('video');
     return !card?.contains(document.activeElement) && !(player && !player.paused && !player.ended);
   }
@@ -570,7 +593,8 @@ export default async function (ctx, sdk) {
     return board().nodes.filter(node => {
       const card = cardElements.get(node.id);
       const player = node.type === 'video' && card?.querySelector('video');
-      if (selected.has(node.id) || card?.contains(document.activeElement) || player && !player.paused && !player.ended) return true;
+      // Keep single-card focus, but a marquee or Ctrl+A must not mount the entire board.
+      if (selected.size === 1 && selected.has(node.id) || card?.contains(document.activeElement) || player && !player.paused && !player.ended) return true;
       const size = cardSize(node);
       return node.x <= right && node.x + size.width >= left && node.y <= bottom && node.y + size.height >= top;
     });
@@ -595,6 +619,7 @@ export default async function (ctx, sdk) {
       const signature = cardSignature(node, overview);
       const preserveDOM = windowOnly || renderer?.renderKey || (typeof renderer?.preserveDOM === 'function' ? renderer.preserveDOM(node) : renderer?.preserveDOM);
       if (preserveDOM && existing?.studioRenderer === renderer && existing?.studioSignature === signature && existing.studioOverview === overview) {
+        Object.assign(renderedNodes.get(node.id), { x: node.x, y: node.y });
         existing.classList.toggle('selected', selected.has(node.id));
         if (existing.style.left !== node.x + 'px') existing.style.left = node.x + 'px';
         if (existing.style.top !== node.y + 'px') existing.style.top = node.y + 'px';
@@ -801,7 +826,9 @@ export default async function (ctx, sdk) {
         selected.clear();
         selected.add(card.dataset.node);
       }
-      drag = { type: "nodes", start: coordinates(event), nodes: board().nodes.filter((n) => selected.has(n.id)).map((n) => ({ id: n.id, x: n.x, y: n.y })) };
+      const byId = new Map(board().nodes.map(node => [node.id, node]));
+      drag = { type: "nodes", start: coordinates(event), byId, wires: relatedWires(selected),
+        nodes: selectedNodes().map(({ id, x, y }) => ({ id, x, y })) };
     } else if (left && !space) {
       if (connecting) stopConnecting();
       const extend = event.shiftKey || event.ctrlKey || event.metaKey;
@@ -845,14 +872,13 @@ export default async function (ctx, sdk) {
       if (drag.type === "nodes") {
         const delta = moveDelta(drag.nodes, point.x - drag.start.x, point.y - drag.start.y);
         for (const before of drag.nodes) {
-          const node = board().nodes.find((n) => n.id === before.id);
+          const node = drag.byId.get(before.id);
           node.x = before.x + delta.x;
           node.y = before.y + delta.y;
           const item = cardElements.get(node.id);
           if (item) { item.style.left = node.x + "px"; item.style.top = node.y + "px"; }
         }
-        ;
-        paintWires();
+        for (const wire of drag.wires) positionWire(wire.path, drag.byId.get(wire.from), drag.byId.get(wire.to));
       } else {
         selectionBox.hidden = false;
         Object.assign(selectionBox.style, {
@@ -861,12 +887,13 @@ export default async function (ctx, sdk) {
           width: Math.abs(point.x - drag.start.x) * s.viewport.zoom + "px",
           height: Math.abs(point.y - drag.start.y) * s.viewport.zoom + "px"
         });
-        for (const node of board().nodes) {
-          const size = cardSize(node), inside = node.x + size.width >= Math.min(point.x, drag.start.x) && node.x <= Math.max(point.x, drag.start.x) && node.y + size.height >= Math.min(point.y, drag.start.y) && node.y <= Math.max(point.y, drag.start.y);
-          if (inside || drag.extend && drag.selected.has(node.id)) selected.add(node.id);
-          else selected.delete(node.id);
-        }
-        updateSelectionTools();
+        drag.query ||= selectionIndex(board().nodes, cardSize);
+        const hits = drag.query(drag.start, point), changed = [];
+        if (drag.extend) for (const id of drag.selected) hits.add(id);
+        for (const id of selected) if (!hits.has(id)) { selected.delete(id); changed.push(id); }
+        for (const id of hits) if (!selected.has(id)) { selected.add(id); changed.push(id); }
+        for (const id of changed) cardElements.get(id)?.classList.toggle('selected', selected.has(id));
+        for (const wire of relatedWires(changed)) markWire(wire);
       }
     }
   }
@@ -878,7 +905,7 @@ export default async function (ctx, sdk) {
     if (!drag) return;
     const previous = drag;
     drag = null;
-    if (previous.type === "nodes") for (const before of previous.nodes) Object.assign(board().nodes.find((n) => n.id === before.id), before);
+    if (previous.type === "nodes") for (const before of previous.nodes) Object.assign(previous.byId.get(before.id), before);
     if (previous.type === "pan") s.viewport = previous.before;
     if (previous.type === "select") {
       selected.clear();
@@ -926,19 +953,16 @@ export default async function (ctx, sdk) {
     if (previous.type === "nodes" && previous.moved) {
       suppressCardClick = true;
       setTimeout(() => { suppressCardClick = false }, 0);
-      const operations = previous.nodes.map((old) => {
-        const n = board().nodes.find((n2) => n2.id === old.id);
-        const patch = { x: n.x, y: n.y };
-        Object.assign(n, old);
-        return { type: "update", id: old.id, patch };
-      }).filter((op) => previous.nodes.some((n) => n.id === op.id && (n.x !== op.patch.x || n.y !== op.patch.y)));
+      const moves = [];
+      for (const old of previous.nodes) {
+        const node = previous.byId.get(old.id);
+        if (node.x !== old.x || node.y !== old.y) moves.push({ id: old.id, patch: { x: node.x, y: node.y } });
+        Object.assign(node, old);
+      }
       try {
-        if (operations.length) {
-          await edit(operations, { repaint: false });
-          for (const before of previous.nodes) {
-            const node = board().nodes.find((item) => item.id === before.id);
-            view.syncRenderedNode(before.id, { x: node.x, y: node.y });
-          }
+        if (moves.length) {
+          await edit([{ type: 'layout', nodes: moves }], { repaint: false });
+          for (const { id, patch } of moves) if (renderedNodes.has(id)) Object.assign(renderedNodes.get(id), patch);
         }
       } catch (error) {
         render();
@@ -1036,8 +1060,17 @@ export default async function (ctx, sdk) {
     }
   }));
   const resizeObserver = typeof window.ResizeObserver === "function" ? new window.ResizeObserver(entries => {
-    for (const entry of entries) if (entry.target.dataset.node) cardSizes.delete(entry.target.dataset.node);
-    placeContextTools(); scheduleCanvasWindow(true); paintWires();
+    const resized = entries.map(entry => entry.target.dataset.node).filter(Boolean);
+    for (const id of resized) cardSizes.delete(id);
+    placeContextTools(); scheduleCanvasWindow(true);
+    if (resized.length) {
+      if (drag?.type === 'select') drag.query = null;
+      const nodes = new Map(board().nodes.map(node => [node.id, node]));
+      for (const wire of relatedWires(resized)) {
+        const from = nodes.get(wire.from), to = nodes.get(wire.to);
+        if (from && to) positionWire(wire.path, from, to);
+      }
+    }
   }) : null;
   resizeObserver?.observe(stage);
   resizeObserver?.observe(cards);
@@ -1127,7 +1160,7 @@ export default async function (ctx, sdk) {
       if (!rendered) return false;
       Object.assign(rendered, patch);
       const card = cardElements.get(id);
-      if (card) { card.studioNode = JSON.stringify(rendered); card.studioSignature = cardSignature(rendered, card.studioOverview); }
+      if (card) card.studioSignature = cardSignature(rendered, card.studioOverview);
       return true;
     },
     register(owner, definition) {

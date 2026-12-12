@@ -2,40 +2,49 @@ import { readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { fetch, FormData, EnvHttpProxyAgent } from 'undici'
-const invalid = message => { throw Object.assign(Error(message), { status: 400 }) }
 import { prepareReferences } from './references.js'
+import { pixelChannel } from './channels.js'
 
-export function normalizeConfig(input) {
-  let baseUrl = String(input.baseUrl || 'https://ai-pixel.online').replace(/\/$/, '').replace(/\/v1(?:\/images\/(?:generations|edits))?$/, '')
-  const url = new URL(baseUrl)
+const invalid = message => { throw Object.assign(Error(message), { status: 400 }) }
+export const models = pixelChannel.models
+
+export function normalizeConfig(input, channel = pixelChannel) {
+  const baseUrl = String(input.baseUrl || channel.baseUrl).trim().replace(/\/+$/, '').replace(/\/v1(?:\/images\/(?:generations|edits))?$/, '')
+  let url
+  try { url = new URL(baseUrl) } catch { invalid('图片接口地址无效') }
   if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname))) || url.username || url.password || url.search || url.hash) invalid('接口地址需为 HTTPS 服务地址')
-  const model = input.model || 'gpt-image-2'
-  if (typeof model !== 'string' || !/^[\w./:-]{1,100}$/.test(model)) invalid('图片模型名称无效')
-  if (typeof input.apiKey !== 'string' || input.apiKey.length > 4096) invalid('API Key 无效')
+  const model = input.model || channel.defaultModel
+  if (!channel.models.some(item => item.id === model)) invalid(`请选择支持的 ${channel.label} 模型`)
+  if (typeof input.apiKey !== 'string' || input.apiKey.length > 4096 || /[\r\n]/.test(input.apiKey.trim())) invalid('API Key 无效')
   return { baseUrl, model, apiKey: input.apiKey.trim() }
 }
-export async function createConfig(directory, { env = process.env, configPath = join(homedir(), '.codex', 'config.toml'), legacy, writeSnapshot } = {}) {
+export async function createConfig(directory, { env = process.env, configPath = join(homedir(), '.codex', 'config.toml'), legacy, writeSnapshot, channel = pixelChannel } = {}) {
   await mkdir(directory, { recursive: true })
-  const file = join(directory, 'pixel-private.json')
+  const file = join(directory, channel.file)
   let value
-  try { value = normalizeConfig(JSON.parse(await readFile(file, 'utf8'))) }
+  try { value = normalizeConfig(JSON.parse(await readFile(file, 'utf8')), channel) }
   catch (error) {
-    if (error.code !== 'ENOENT') throw Error('图片服务私有配置无法读取，请检查 pixel-private.json；原文件已保留')
-    const inherited = await legacy?.()
-    const config = inherited ? '' : await readFile(configPath, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; return '' })
-    const section = config.match(/^\[skills\.ai-pixel-image2\.env\]\s*$([\s\S]*?)(?=^\[|$(?![\s\S]))/m)?.[1] || ''
-    const get = name => env[name] || section.match(new RegExp('^' + name + '\\s*=\\s*"([^"\\r\\n]*)"', 'm'))?.[1] || ''
-    value = normalizeConfig(inherited || { baseUrl: get('AI_PIXEL_API_BASE_URL'), model: get('AI_PIXEL_IMAGE_MODEL'), apiKey: get('AI_PIXEL_API_KEY') })
-    // Imported once, then independent of Codex or skill installation.
+    if (error.code !== 'ENOENT') throw Error(`图片服务私有配置无法读取，请检查 ${channel.file}；原文件已保留`)
+    let initial = { apiKey: '' }
+    // Only the original channel imports existing environment, skill, or canvas settings.
+    if (channel === pixelChannel) {
+      const inherited = await legacy?.()
+      const config = inherited ? '' : await readFile(configPath, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; return '' })
+      const section = config.match(/^\[skills\.ai-pixel-image2\.env\]\s*$([\s\S]*?)(?=^\[|$(?![\s\S]))/m)?.[1] || ''
+      const get = name => env[name] || section.match(new RegExp('^' + name + '\\s*=\\s*"([^"\\r\\n]*)"', 'm'))?.[1] || ''
+      initial = inherited || { baseUrl: get('AI_PIXEL_API_BASE_URL'), model: get('AI_PIXEL_IMAGE_MODEL'), apiKey: get('AI_PIXEL_API_KEY') }
+    }
+    value = normalizeConfig(initial, channel)
     await writeSnapshot(file, JSON.stringify(value, null, 2))
   }
   let queue = Promise.resolve()
   return {
     private: () => ({ ...value }),
-    public: () => ({ baseUrl: value.baseUrl, model: value.model, hasKey: !!value.apiKey }),
+    public: () => ({ baseUrl: value.baseUrl, model: value.model, hasKey: !!value.apiKey, models: channel.models.map(item => ({ ...item })) }),
     save(input) {
       const task = queue.then(async () => {
-        const next = normalizeConfig({ ...value, ...input, apiKey: input.apiKey?.trim() || value.apiKey })
+        const apiKey = typeof input.apiKey === 'string' && !input.apiKey.trim() ? value.apiKey : input.apiKey ?? value.apiKey
+        const next = normalizeConfig({ ...value, ...input, apiKey }, channel)
         await writeSnapshot(file, JSON.stringify(next, null, 2)); value = next
         return { baseUrl: value.baseUrl, model: value.model, hasKey: !!value.apiKey }
       }); queue = task.catch(() => {}); return task

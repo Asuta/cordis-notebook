@@ -24,7 +24,7 @@
 - 撤销/重做会检查相关内容是否已被修改，冲突时保留现状并提示；撤销断线或删除会恢复原输入顺序。
 - 画板名称与卡片文字一样自动保存并保留未保存草稿；其他页面同时修改名称时不会直接覆盖。
 - 各次生成保存独立结果；没有改动即自动生图或连线即运行的行为。
-- 每次提交立即在右侧预留独立结果框和来源连线，显示排队或生成动画，完成后原位显示图片或视频。生成过程中可继续点击生成，各次任务冻结自己的输入；当前全局同时执行 2 项，最多保留 20 个未完成任务，其余排队。任务框支持单独暂停、恢复查询，失败不会影响其他任务；刷新后保留位置和状态。
+- 每次提交立即在右侧预留独立结果框和来源连线，显示启动或生成动画，完成后原位显示图片或视频。生成过程中可继续点击生成，各次任务冻结自己的输入；已接收的任务并行启动，不等待其他任务完成。画布仍最多接受 20 个未完成任务，上游服务的排队或限流不受此设置影响。任务框支持单独暂停、恢复查询，失败不会影响其他任务；刷新后保留位置和状态。
 
 ## 画布交互第一轮
 
@@ -61,11 +61,23 @@
 
 Agent 保留原有 10 个工具，通过 `studio_read.actions` 和 `studio_action` 发现并调用模型搜索、模型定义、生成、恢复查询和结束跟踪；图片与视频都可通过已有导入工具加入。具体字段及操作步骤见 `agent.md`。
 
-## 4dai GPT Image
+## 4dai 图片模型
 
-侧栏「⚙ 4dai」可配置 API Key、接口地址和模型，默认接口为 https://api.4dai.cc。模型限定为 gpt-image-2.5-sunburst 与 gpt-image-2.5-flare；Key 仅保存在本机 data/apps/studio/plugin-data/image-provider-4dai/4dai-private.json，读取接口只返回是否已配置，留空保存保留原 Key。也可通过 FOURDAI_API_KEY、FOURDAI_BASE_URL、FOURDAI_IMAGE_MODEL 首次导入。
+侧栏「⚙ 4dai」可配置 API Key、接口地址和模型，默认接口为 https://api.4dai.cc。可选模型与接口 `/v1/models` 返回的 8 个一致：gpt-image-2.5-sunburst、gpt-image-2.5-flare、gpt-image-2.6-sunburst、gpt-image-2.6-flare、gemini-nano-banana-2.1、gemini-3-pro-image-preview、gemini-3.1-flash-image-preview、seedream-5.5-2k。Key 仅保存在本机 data/apps/studio/plugin-data/image-provider-4dai/4dai-private.json，读取接口只返回是否已配置，留空保存保留原 Key。也可通过 FOURDAI_API_KEY、FOURDAI_BASE_URL、FOURDAI_IMAGE_MODEL 首次导入。
 
-不带参考图时调用 /v1/images/generations JSON；带图片参考时调用 /v1/images/edits multipart image[]。支持 PNG/JPEG/WebP 图片，最多 10 张；不接受视频参考。响应支持 Base64 或 HTTPS 图片 URL。此渠道未做真实付费生成验收。
+gpt-image 与 seedream 模型不带参考图时调用 /v1/images/generations JSON，带图片参考时调用 /v1/images/edits multipart image[]，响应支持 Base64 或 HTTPS 图片 URL。gemini 模型走 /v1/chat/completions：提示词和参考图（data URL）作为同一条 user 消息发送，比例以文字追加到提示词，结果从回复的 data URL 中解码。支持 PNG/JPEG/WebP 图片，最多 10 张；不接受视频参考。
+
+## 4dMAX 渠道
+
+在媒体生成卡片的「图片服务」选择「4dMAX」。侧栏「⚙ 4dMAX」管理独立的接口地址、API Key 和默认模型，Key 存在应用数据目录的 `plugin-data/image-provider-4dai/4dai-max-private.json`，也可在首次启动时通过 `FOURDAI_MAX_API_KEY` 导入。
+
+渠道提供 GPT Image 2、2.5 Flare / Sunburst、2.6 Flare / Sunburst，以及 Gemini 3 Pro Image、Gemini 3.1 Flash Image 和 Gemini Nano Banana 2.1。选择 2.6 Flare 或 Sunburst 后，可以在卡片上为该模型设置「图片推理强度」为低、中、高，或留用服务端默认值。推理强度使用 `complexity` 字段，画质设置保持独立。
+
+选择 2.5 Flare 或 Sunburst 后，可在卡片的「图片画质」中选择自动、低、中、高、超高（XHigh）或最高（Max）。旧卡片默认保持高画质。该选项通过 `quality` 发送，文生图和参考图编辑共用同一设置。
+
+## 4dai 2.6 Sunburst 渠道
+
+侧栏「⚙ 4dai 2.6」是与上面相互独立的渠道：接口地址同为 https://api.4dai.cc，使用单独的 Key，仅支持 gpt-image-2.6-sunburst 一个模型。生成卡片选择「4dai 2.6 · Sunburst」时使用该渠道；两个渠道的 Key、默认模型和开关互不影响。Key 保存在 data/apps/studio/plugin-data/image-provider-4dai-26/4dai-26-private.json，也可通过 FOURDAI_26_API_KEY、FOURDAI_26_BASE_URL、FOURDAI_26_IMAGE_MODEL 首次导入。调用方式与 4dai 图片模型的 gpt-image 路径相同。
 
 ## 速登 GPT Image
 
@@ -75,9 +87,11 @@ Agent 保留原有 10 个工具，通过 `studio_read.actions` 和 `studio_actio
 
 ## AI Pixel
 
-首次启动从进程环境或本机 `.codex/config.toml` 的 `[skills.ai-pixel-image2.env]` 导入现有接口、Key 和模型，随后独立保存到 `data/apps/studio/plugin-data/image-provider-pixel/pixel-private.json`；升级时优先一次性导入旧 `canvas/pixel-private.json`，保留旧文件并以新配置为准。默认 `https://ai-pixel.online`、`gpt-image-2`。不运行技能脚本，不在前端或仓库保存 Key；设置界面只显示是否已配置，留空保存保留原 Key。
+首次启动从进程环境或本机 `.codex/config.toml` 的 `[skills.ai-pixel-image2.env]` 导入现有接口、Key 和模型，随后独立保存到 `data/apps/studio/plugin-data/image-provider-pixel/pixel-private.json`；升级时优先一次性导入旧 `canvas/pixel-private.json`，保留旧文件并以新配置为准。默认 `https://ai-pixel.online`、`gpt-image-2`。渠道支持接口 `/v1/models` 中的 3 个图片模型：`gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`；生成卡片可独立选择模型，未指定时使用设置中的默认模型。不运行技能脚本，不在前端或仓库保存 Key；设置界面只显示是否已配置，留空保存保留原 Key。
 
-纯文本请求为 `/v1/images/generations` JSON；有参考图时为 `/v1/images/edits` multipart `image[]`。Node 请求使用环境代理。生成超时 10 分钟，最多同时执行 2 项用户/Agent 明确启动的任务，最多保留 20 项待完成任务。比例与目标分辨率转换为按 64 像素对齐的 size；最终实际尺寸以返回图片为准。
+同一个插件还提供独立的 **Pixel 2** 渠道。侧栏「⚙ Pixel 2」维护它的接口地址、API Key 和默认模型，生成卡片在「图片服务」中选择「Pixel 2」。默认接口为 `https://api.ai-pixel.online/v1`，默认模型是 `gpt-image-2.6-sunburst`；可选模型包含 AI Pixel 的三个模型，以及 `gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`。Pixel 2 的设置单独保存为 `pixel-2-private.json`，不读取或覆盖原 AI Pixel 的 Key。两个渠道共用下面的传输方式。
+
+纯文本请求为 `/v1/images/generations` JSON；有参考图时为 `/v1/images/edits` multipart `image[]`。Node 请求使用环境代理。生成超时 10 分钟。比例与目标分辨率转换为按 64 像素对齐的 size；最终实际尺寸以返回图片为准。
 
 较大的参考图仅在上传时生成优化副本，使参考图总量不超过约 1.875 MiB，预留 multipart 和提示词空间。优先保持细节，不透明图片使用 JPEG，透明图片保留 PNG 透明通道；必要时缩小参考副本。画布素材原图、下载原图和目标生成分辨率不变。这是当前上传链路的兼容措施，不代表图片服务公布的大小限制。
 

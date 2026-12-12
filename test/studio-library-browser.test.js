@@ -8,6 +8,47 @@ import sharp from 'sharp'
 import { createHost } from '../server/server.js'
 import { until, videoFixture } from './helpers/studio-wavespeed.js'
 
+test('素材库批量导入并发上传、失败继续、保持目标目录且不创建画布卡片', { skip: process.env.CORDIS_BROWSER_TEST !== '1', timeout: 40000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cordis-library-upload-'))
+  let host, browser
+  t.after(async () => { await browser?.close(); await host?.close(); await rm(dir, { recursive: true, force: true }) })
+  host = await createHost({ port: 0, dataDir: dir, locationRoot: dir, initialApplication: 'studio' })
+  const origin = 'http://127.0.0.1:' + host.server.address().port
+  const request = async (path = '', body) => {
+    const response = await fetch(origin + '/api/studio' + path, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-Application-Session': host.applications.session }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+    assert.equal(response.status, 200); return response.json()
+  }
+  const initial = await request(), library = await request('/asset-library')
+  const created = await request('/asset-library', { revision: library.revision, type: 'mkdir', name: '批量导入', parentId: null }), folderId = created.folders[0].id
+  browser = await chromium.launch({ headless: true })
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+  let started = 0, release
+  const gate = new Promise(resolve => { release = resolve })
+  await page.route('**/api/studio/upload', async route => {
+    if (++started === 6) release()
+    await gate; await route.continue()
+  })
+  await page.goto(origin)
+  await page.getByRole('tab', { name: '素材库', exact: true }).click()
+  const side = page.locator('.asset-sidebar')
+  await side.locator('[data-location="folder:' + folderId + '"]').click()
+  const chooser = page.waitForEvent('filechooser')
+  await side.getByRole('button', { name: '上传', exact: true }).click()
+  const png = await sharp({ create: { width: 160, height: 120, channels: 3, background: '#91ad76' } }).png().toBuffer()
+  await (await chooser).setFiles([...Array.from({ length: 8 }, (_, i) => ({ name: 'batch-' + i + '.png', mimeType: 'image/png', buffer: png })), { name: 'bad.png', mimeType: 'image/png', buffer: Buffer.from('invalid image') }])
+  // Navigation during the batch must not change the original destination.
+  await side.locator('[data-location=all]').click()
+  await until(async () => (await page.locator('.asset-upload-task').innerText()).includes('8 成功，1 失败'), '导入未完成', 15000)
+  assert.equal(started, 9)
+  await page.getByText('查看失败文件', { exact: true }).click()
+  assert.match(await page.locator('.asset-upload-task').innerText(), /bad.png/)
+  const state = await request(), after = await request('/asset-library')
+  assert.equal(Object.keys(state.assets).length, 8)
+  assert.deepEqual(state.boards, initial.boards)
+  assert.ok(Object.keys(state.assets).every(id => after.items[id].folderId === folderId))
+  await until(async () => await side.locator('.asset-tile[data-kind=image]').count() === 8)
+})
+
 test('素材库浏览器：目录与收藏集、多窗口多标签、缩放拖动、批量画布引用和回收恢复', { skip: process.env.CORDIS_BROWSER_TEST !== '1', timeout: 65000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'cordis-library-browser-'))
   let host, browser, page

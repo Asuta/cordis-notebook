@@ -10,6 +10,10 @@ export interface CanvasDocuments {
   types: Registry<CardType>
   snapshots: Registry<{ id: string; read(): Record<string, unknown>; revision?(): unknown }>
   read(): CanvasState
+  asset(id: string): CanvasAsset | undefined
+  assets(): CanvasState['assets']
+  job(id: string): CanvasState['jobs'][number] | undefined
+  jobsByStatus(statuses: string[]): CanvasState['jobs']
   edit(boardId: string, revision: number, operations: CanvasOperation[], requestId?: string): Promise<EditResult>
   addBoard(title: string): Promise<CanvasBoard>
   addImage(bytes: Buffer, name?: string): Promise<CanvasAsset>
@@ -19,7 +23,7 @@ export interface CanvasDocuments {
   image(id: string, thumbnail?: boolean): Promise<Buffer>
   /** Callback is synchronous; network and image decoding must happen outside the transaction. */
   records<T extends object = Record<string, unknown>>(namespace: string): { read(): T[]; change<R>(callback: (transaction: RecordTransaction<T>) => R extends PromiseLike<unknown> ? never : R): Promise<R> }
-  observe(owner: Context, callback: (board: CanvasBoard) => void | Promise<void>): () => unknown
+  observe(owner: Context, callback: (board: CanvasBoard, operations: CanvasOperation[]) => void | Promise<void>): () => unknown
   /** Server-only, one-time compatibility bridge. Never send this result to the client. */
   legacyPixelConfig(): Promise<{ baseUrl: string; model: string; apiKey: string } | null>
 }

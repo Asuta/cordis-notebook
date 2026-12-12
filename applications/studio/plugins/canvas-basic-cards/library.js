@@ -98,7 +98,7 @@ export function createAssetLibrary(documents, legacyFavorites = () => []) {
         if (!entry) fail('没有可撤销或重做的素材整理操作')
         target.push({ label: entry.label, data: value.data }); value.data = entry.data
       } else {
-        const previous = copy(value.data), label = apply(value.data, input, documents.read().assets)
+        const previous = copy(value.data), label = apply(value.data, input, documents.assets())
         value.undo.push({ label, data: previous }); value.undo = value.undo.slice(-20); value.redo = []
       }
       value.revision++; tx.records.splice(0, tx.records.length, value)
@@ -108,7 +108,7 @@ export function createAssetLibrary(documents, legacyFavorites = () => []) {
   return {
     read: () => expose(current()), mutate,
     favorites: () => {
-      const assets = documents.read().assets
+      const assets = documents.assets()
       return { assetIds: current().data.collections.find(item => item.id === 'favorites').assetIds.filter(id => Object.hasOwn(assets, id)) }
     },
     async favorite(input) {

@@ -8,7 +8,7 @@
     "schemaVersion": 1,
     "id": "image-provider-4dai",
     "name": "4dai OpenAI 图片",
-    "description": "通过 4dai 调用 GPT Image 文生图与参考图编辑",
+    "description": "通过 4dai 调用 GPT Image、Gemini 与 Seedream 图片模型",
     "defaultEnabled": true,
     "order": 15,
     "requires": { "server": ["http", "imageGeneration"], "client": ["canvasUI", "canvasSession"] },

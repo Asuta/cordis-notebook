@@ -1,9 +1,23 @@
 import { createHash } from 'node:crypto'
 
+const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex')
+
+export function clientVersion(store, snapshots, at = store.cursor()) {
+  const config = hash([store.types.list().map(({ id, label, fields, accepts, output }) => ({ id, label, fields, accepts, output })), snapshots.list().map(item => [item.id, item.revision ? item.revision() : item.read()])])
+  const cursor = { ...at, config }
+  return { cursor, stateRevision: hash(cursor) }
+}
+
 export function clientStateRevision(store, snapshots) {
-  // Include plugin/config changes too. A fresh store instance invalidates clients
-  // after a backend restart, even when its in-memory counter starts over.
-  return createHash('sha256').update(JSON.stringify([store.revision?.(), store.types.list().map(({ id, label, fields, accepts, output }) => ({ id, label, fields, accepts, output })), snapshots.list().map(item => [item.id, item.revision ? item.revision() : item.read()])])).digest('hex')
+  return clientVersion(store, snapshots).stateRevision
+}
+
+export function serializeChanges(store, snapshots, input) {
+  const version = clientVersion(store, snapshots)
+  const delta = input?.cursor?.config === version.cursor.config && store.delta(input.cursor, input.boards)
+  if (!delta) return { reset: serializeClientState(store, snapshots) }
+  delta.boards = delta.boards.map(board => serializeClientBoard(board, store.types))
+  return { ...delta, ...version }
 }
 
 export function serializeClientBoard(board, types) {
@@ -29,7 +43,7 @@ export function serializeClientState(store, snapshots) {
     ...store.read(),
     ...Object.assign({}, ...snapshots.list().map(item => item.read())),
     types: store.types.list().map(({ id, label, fields, accepts, output, defaults }) => ({ id, label, fields, accepts, output, defaults: defaults() })),
-    stateRevision: clientStateRevision(store, snapshots),
+    ...clientVersion(store, snapshots),
   }
   state.boards = state.boards.map(board => serializeClientBoard(board, store.types))
   return state

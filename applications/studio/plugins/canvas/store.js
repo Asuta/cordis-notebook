@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import sharp from 'sharp'
 import { createNodeRegistry } from './registry.js'
 import { applyOperation, applyOperations, validateBoard, invalid, string } from './model.js'
@@ -12,7 +13,7 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
   await mkdir(join(directory, 'images'), { recursive: true })
   await mkdir(join(directory, 'videos'), { recursive: true })
   const file = join(directory, 'studio.json')
-  const instance = randomUUID()
+  let instance = randomUUID()
   const smallImageJobs = new Map()
   let state, revision = 0
   try { state = JSON.parse(await readFile(file, 'utf8')) }
@@ -43,23 +44,78 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
     queue = task.catch(() => {})
     return task
   }
+  // Only publish change stamps after a successful atomic write. Keep one stamp
+  // per asset/job, not prior snapshots; job slots preserve chronological order.
+  const assetStamps = new Map(), jobStamps = [], extensionStamps = new Map()
+  const jobsById = new Map(), jobsByStatus = new Map()
+  function indexJobs() {
+    jobsById.clear(); jobsByStatus.clear()
+    for (const job of state.jobs) {
+      jobsById.set(job.id, job)
+      if (!jobsByStatus.has(job.status)) jobsByStatus.set(job.status, [])
+      jobsByStatus.get(job.status).push(job)
+    }
+  }
+  indexJobs()
+  async function commit(next, { assets = [], extensions = [], reset = false } = {}) {
+    await writeSnapshot(file, JSON.stringify(next, null, 2))
+    const previous = state
+    state = next; revision++
+    if (reset) {
+      instance = randomUUID(); assetStamps.clear(); jobStamps.length = 0; extensionStamps.clear()
+    } else {
+      for (const id of assets) assetStamps.set(id, revision)
+      for (const name of extensions) extensionStamps.set(name, revision)
+      if (previous.jobs !== next.jobs) {
+        jobStamps.length = next.jobs.length
+        next.jobs.forEach((job, i) => { if (!isDeepStrictEqual(job, previous.jobs[i])) jobStamps[i] = revision })
+      }
+    }
+    if (previous.jobs !== next.jobs) indexJobs()
+  }
+  const cursor = () => ({ instance, revision })
+  function delta(since, boards) {
+    if (since?.instance !== instance || !Number.isSafeInteger(since.revision) || since.revision < 0 || since.revision > revision) return null
+    const changed = {
+      boards: state.boards.filter(board => boards?.[board.id] !== board.revision),
+      boardIds: state.boards.map(board => board.id),
+      assets: [], removed: [], jobs: [], jobCount: state.jobs.length, extensions: {},
+    }
+    for (const [id, stamp] of assetStamps) if (stamp > since.revision) {
+      if (state.assets[id]) changed.assets.push(state.assets[id]); else changed.removed.push(id)
+    }
+    jobStamps.forEach((stamp, i) => { if (stamp > since.revision) changed.jobs.push([i, state.jobs[i]]) })
+    for (const [name, stamp] of extensionStamps) if (stamp > since.revision) changed.extensions[name] = state.extensions?.[name] ?? []
+    return structuredClone(changed)
+  }
+  const addAsset = asset => enqueue(() => commit({ ...state, assets: { ...state.assets, [asset.id]: structuredClone(asset) } }, { assets: [asset.id] }))
   const store = {
     directory, types, revision: () => `${instance}:${revision}`,
+    cursor, delta,
+    asset: id => structuredClone(state.assets[id]),
+    assets: () => structuredClone(state.assets),
+    board: id => structuredClone(state.boards.find(board => board.id === id)),
+    job: id => structuredClone(jobsById.get(id)),
+    jobsByStatus: statuses => structuredClone(statuses.flatMap(status => jobsByStatus.get(status) || [])),
     read: () => structuredClone(state),
     change(fn) {
-      return enqueue(async () => { const next = structuredClone(state), result = await fn(next); await writeSnapshot(file, JSON.stringify(next, null, 2)); state = structuredClone(next); revision++; return result })
+      return enqueue(async () => { const next = structuredClone(state), result = await fn(next); await commit(structuredClone(next), { reset: true }); return result })
     },
     flush: () => queue,
     records(namespace) {
       if (!/^[a-z][a-z0-9-]*$/.test(namespace)) throw Error('记录空间无效')
-      const records = value => namespace === 'image-generation' ? value.jobs : ((value.extensions ||= {})[namespace] ||= [])
+      const jobs = namespace === 'image-generation'
+      const read = () => structuredClone(jobs ? state.jobs : state.extensions?.[namespace] || [])
       return {
-        read: () => structuredClone(namespace === 'image-generation' ? state.jobs : state.extensions?.[namespace] || []),
-        change: callback => store.change(next => {
+        read,
+        change: callback => enqueue(async () => {
+          const next = { ...state, boards: state.boards.slice() }
+          let open = true
           const tx = {
-            records: records(next),
+            records: read(),
             board: id => structuredClone(next.boards.find(b => b.id === id)),
             edit(id, operations) {
+              if (!open) invalid('文档事务已结束')
               const index = next.boards.findIndex(b => b.id === id)
               if (index < 0) invalid('画板不存在')
               let board = next.boards[index]
@@ -67,9 +123,14 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
               next.boards[index] = board
             },
           }
-          const result = callback(tx)
+          let result
+          try { result = callback(tx) } finally { open = false }
           if (result?.then) throw Error('文档事务不能执行异步操作')
-          return structuredClone(result)
+          const output = structuredClone(result)
+          if (jobs) next.jobs = structuredClone(tx.records)
+          else next.extensions = { ...state.extensions, [namespace]: structuredClone(tx.records) }
+          await commit(next, { extensions: jobs ? [] : [namespace] })
+          return output
         }),
       }
     },
@@ -93,18 +154,21 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
         const next = { ...state, boards: state.boards.slice() }
         next.boards[index] = result.board
         if (requestId) next.editReceipts = [...(state.editReceipts || []), { id: requestId, signature }].slice(-256)
-        await writeSnapshot(file, JSON.stringify(next, null, 2))
-        state = next
-        revision++
-        return { board: structuredClone(result.board), inverse: structuredClone(result.inverse) }
+        await commit(next)
+        return { board: structuredClone(result.board), inverse: structuredClone(result.inverse), cursor: cursor() }
       })
     },
     async addBoard(title) {
       string(title, 120, '画板名称')
-      return store.change(state => { if (state.boards.length >= 50) invalid('最多创建 50 个画板'); const board = newBoard(title || '新的画板'); state.boards.push(board); return structuredClone(board) })
+      return enqueue(async () => {
+        if (state.boards.length >= 50) invalid('最多创建 50 个画板')
+        const board = newBoard(title || '新的画板')
+        await commit({ ...state, boards: [...state.boards, board] })
+        return structuredClone(board)
+      })
     },
     async duplicateBoard(boardId) {
-      return store.change(state => {
+      return enqueue(async () => {
         if (state.boards.length >= 50) invalid('最多创建 50 个画板')
         const source = state.boards.find(board => board.id === boardId)
         if (!source) invalid('画板不存在')
@@ -117,7 +181,7 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
         }
         let board = newBoard(title)
         for (const operation of operations) board = applyOperation(board, operation, state.assets, types).board
-        state.boards.push(board)
+        await commit({ ...state, boards: [...state.boards, board] })
         return structuredClone(board)
       })
     },
@@ -132,7 +196,7 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
       await sharp(encoded.data).resize({ width: 640, height: 640, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toFile(join(directory, 'images', id + '.webp'))
       await smallImage(id)
       const asset = { id, kind: 'image', mimeType: 'image/png', name: String(name).slice(0, 120), width: encoded.info.width, height: encoded.info.height, createdAt: Date.now() }
-      await store.change(state => { state.assets[id] = asset }); return asset
+      await addAsset(asset); return asset
     },
     async image(id, thumbnail = false) {
       if (!state.assets[id] || state.assets[id].kind === 'video' || !/^[a-f0-9-]{36}$/.test(id)) throw Object.assign(Error('图片不存在'), { status: 404 })
@@ -143,7 +207,7 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
       const info = videoMetadata(bytes), id = randomUUID()
       await writeFile(join(directory, 'videos', id + '.' + info.extension), bytes)
       const asset = { id, kind: 'video', name: String(name).slice(0, 120), ...info, size: bytes.length, createdAt: Date.now() }
-      await store.change(state => { state.assets[id] = asset }); return asset
+      await addAsset(asset); return asset
     },
     mediaFile(id) {
       const asset = state.assets[id]
@@ -155,10 +219,12 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
     async media(id) { return readFile(store.mediaFile(id).path) },
     async purgeAssets(ids, libraryRevision) {
       if (!Array.isArray(ids) || !ids.length || ids.length > 10000 || ids.some(id => typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id))) invalid('永久删除素材参数无效')
-      const removed = await store.change(next => {
+      const targets = new Set(ids)
+      const removed = await enqueue(async () => {
+        const next = { ...state, assets: { ...state.assets }, extensions: structuredClone(state.extensions) }
         const library = next.extensions?.['asset-library']?.[0]
         if (!library || library.revision !== libraryRevision) throw Object.assign(Error('素材库已更新，请重试'), { status: 409 })
-        const referenced = new Set(), targets = new Set(ids)
+        const referenced = new Set()
         const scan = value => {
           if (typeof value === 'string') { if (targets.has(value)) referenced.add(value) }
           else if (Array.isArray(value)) value.forEach(scan)
@@ -175,6 +241,7 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
         for (const collection of library.data.collections) collection.assetIds = collection.assetIds.filter(id => !targets.has(id))
         if (next.extensions['asset-favorites']) next.extensions['asset-favorites'] = next.extensions['asset-favorites'].filter(item => !targets.has(item.assetId))
         library.undo = []; library.redo = []; library.revision++
+        await commit(next, { assets: targets, extensions: ['asset-library', 'asset-favorites'] })
         return assets
       })
       const warnings = []
