@@ -59,11 +59,16 @@ test('卡片层级可整组置顶置底，撤销恢复原顺序', () => {
   assert.throws(() => applyOperation(board, { type: 'stack', order: ['a', 'b', 'other'] }, {}), /层级/)
 })
 
-test('视频循环点要求先有 A 点且顺序、时长有效', () => {
+test('视频循环可单设 B 点，区间顺序、时长必须有效', () => {
   const assets = { clip: { kind: 'video', duration: 8 } }
   let board = newBoard('循环')
   board = applyOperation(board, { type: 'add', node: { id: 'v', type: 'video', assetId: 'clip' } }, assets).board
-  assert.throws(() => applyOperation(board, { type: 'update', id: 'v', patch: { loopB: 4 } }, assets), /先设置 A 点/)
+  const onlyB = applyOperation(board, { type: 'update', id: 'v', patch: { loop: true, loopB: 4 } }, assets)
+  assert.equal(onlyB.board.nodes[0].loopB, 4)
+  assert.equal(onlyB.board.nodes[0].loopA, undefined)
+  const undone = applyOperation(onlyB.board, onlyB.inverse, assets).board.nodes[0]
+  assert.equal(undone.loopB, undefined); assert.equal(undone.loop, false)
+  assert.throws(() => applyOperation(board, { type: 'update', id: 'v', patch: { loopB: 0 } }, assets), /晚于视频开头/)
   assert.throws(() => applyOperation(board, { type: 'update', id: 'v', patch: { loopA: 8 } }, assets), /早于视频结束/)
   board = applyOperation(board, { type: 'update', id: 'v', patch: { loopA: 3 } }, assets).board
   assert.throws(() => applyOperation(board, { type: 'update', id: 'v', patch: { loopB: 2 } }, assets), /晚于 A 点/)

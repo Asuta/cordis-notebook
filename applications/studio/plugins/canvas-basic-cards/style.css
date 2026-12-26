@@ -104,10 +104,12 @@
 .studio-app[data-theme='dark'] .studio-resize-overlay{border-color:#91b269}
 .studio-app[data-theme='dark'] .studio-resize-handle{border-color:#91b269;background:#1b241b}
 .studio-video-surface:active{cursor:grabbing}
-.studio-video-surface video{display:block;width:100%;max-height:390px;background:#101711;object-fit:contain;cursor:grab}
+.studio-video-surface video{display:block;width:100%;max-height:390px;background:#101711;object-fit:contain;pointer-events:none}
 .studio-video-overlay{position:absolute;left:50%;top:50%;display:grid;place-items:center;width:48px;height:48px;transform:translate(-50%,-50%);border-radius:50%;background:#10171199;color:#fff;font-size:24px;pointer-events:none;box-shadow:0 4px 18px #0005}
 .studio-video-surface.is-playing .studio-video-overlay{display:none}
 .studio-video-controls{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:center;gap:4px;padding:7px 8px;background:linear-gradient(transparent,#0d140fdd 42%);color:#fff}
+.studio-video-controls,.studio-video-loop-panel{opacity:0;pointer-events:none;transition:opacity .16s ease}
+.studio-card.studio-video:hover .studio-video-controls,.studio-card.studio-video:hover .studio-video-loop-panel,.studio-card.studio-video:has(:focus-visible) .studio-video-controls,.studio-card.studio-video:has(:focus-visible) .studio-video-loop-panel{opacity:1;pointer-events:auto}
 .studio-video-progress{position:relative;display:flex;align-items:center;flex:1;min-width:0}
 .studio-video-progress input{width:100%;min-width:0}
 .studio-video-loop-marker{position:absolute;top:50%;width:2px;height:14px;transform:translate(-50%,-50%);border-radius:1px;background:#cfe3b4;box-shadow:0 0 0 1px #1a2418aa;pointer-events:none}

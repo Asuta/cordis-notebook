@@ -2,6 +2,7 @@ import { cardBounds, fitView, arrangeGrid, moveDelta, overlayPosition, selection
 import { arrangeCanvas, canvasLayouts } from './layouts.js'
 import { createLayoutMenu } from './layout-menu.js'
 import { createMediaViewer } from './media-viewer.js'
+import { createMinimap } from './minimap.js'
 import { createApplicationSettings } from './settings.js'
 export default async function (ctx, sdk) {
   const s = ctx.canvasSession, el = sdk.el, uuid = () => crypto.randomUUID();
@@ -16,6 +17,9 @@ export default async function (ctx, sdk) {
   let stopped = false, drag = null, connecting = null, connectDrag = null, space = false, viewTimer, selectionSignature = "", editingField = null, suppressCardClick = false, renamingBoardId = null;
   let clipboard = null, lastPointer = null, pasteTarget = null;
   const selected = new Set();
+  let favoritesOnly = false, favoriteAssetIds = new Set(), filterPending = false;
+  const matchesFilter = node => !favoritesOnly || ((node.type === 'image' || node.type === 'video') && favoriteAssetIds.has(node.assetId));
+  const visibleNodes = () => favoritesOnly ? board().nodes.filter(matchesFilter) : board().nodes;
   const interactions = new Set();
   const root = el("main", { class: "studio-app" }), side = el("aside", { class: "studio-sidebar" }), main = el("section", { class: "studio-main" });
   const toolbar = el("header", { class: "studio-toolbar" }), stage = el("div", { class: "studio-stage", tabIndex: 0, "aria-label": "无限画布" });
@@ -208,11 +212,33 @@ export default async function (ctx, sdk) {
   zoomLabel.prepend(customZoom);
   zoomLabel.onchange = () => zoom(Number(zoomLabel.value) / 100);
   const focusButton = button("聚焦所选", () => focusView(true)), returnButton = button("返回视图", returnView);
-  controls.append(button("−", () => zoom(s.viewport.zoom / 1.2)), zoomLabel, button("＋", () => zoom(s.viewport.zoom * 1.2)), button("适应画布", () => focusView(false)), focusButton, returnButton);
+  const favoritesButton = button('只看收藏', () => {
+    favoritesOnly = !favoritesOnly;
+    favoritesButton.setAttribute('aria-pressed', String(favoritesOnly));
+    stopConnecting(); clearConnectDrag(); clearPasteTarget();
+    refreshFilter();
+  }, 'studio-favorites-only');
+  favoritesButton.title = '只显示素材库中已收藏的图片和视频';
+  favoritesButton.setAttribute('aria-label', '只看收藏');
+  favoritesButton.setAttribute('aria-pressed', 'false');
+  favoritesButton.hidden = true;
+  const noFavorites = el('div', { class: 'studio-empty', role: 'status', hidden: true }, '当前画板没有已收藏的素材，关闭「只看收藏」可查看全部卡片。');
+  controls.append(button("−", () => zoom(s.viewport.zoom / 1.2)), zoomLabel, button("＋", () => zoom(s.viewport.zoom * 1.2)), button("适应画布", () => focusView(false)), focusButton, returnButton, favoritesButton);
   const hint = el("div", { class: "studio-canvas-hint" }, "中键拖动平移 · 左键框选 · 滚轮缩放 · Esc 退出编辑/选择");
-  bottomControls.append(dock, controls);
+  const minimap = createMinimap({ el, button, stage, s, visibleNodes, storage: sdk.storage.local,
+    size: node => cardSizes.get(node.id) || renderers.get(node.type)?.estimateSize?.(node) || { width: 288, height: node.cardHeight || renderers.get(node.type)?.height || 230 },
+    navigate(x, y, first) {
+      if (drag || connectDrag || s.held) return;
+      if (first) { returnViews.set(s.boardId, { ...s.viewport }); returnButton.disabled = false; }
+      s.viewport.x = Math.max(-1e5, Math.min(1e5, stage.clientWidth / 2 - x * s.viewport.zoom));
+      s.viewport.y = Math.max(-1e5, Math.min(1e5, stage.clientHeight / 2 - y * s.viewport.zoom));
+      lastPointer = null;
+      transform(); scheduleViewport();
+    },
+  });
+  bottomControls.append(dock, controls, minimap.root);
   world.append(svg, cards);
-  stage.append(world, empty, selectionBox, contextTools, bottomControls, hint);
+  stage.append(world, empty, noFavorites, selectionBox, contextTools, bottomControls, hint);
   main.append(toolbar, stage);
   root.append(side, main);
   sdk.mount("app", root);
@@ -238,6 +264,7 @@ export default async function (ctx, sdk) {
     stage.style.backgroundPosition = `${s.viewport.x}px ${s.viewport.y}px`;
     placeContextTools();
     scheduleCanvasWindow(overviewChanged);
+    minimap.refresh();
   }
   function zoom(value, x = stage.clientWidth / 2, y = stage.clientHeight / 2) {
     value = Math.max(0.15, Math.min(3, value));
@@ -263,7 +290,7 @@ export default async function (ctx, sdk) {
     return size;
   }
   const bottomInset = () => (bottomControls.offsetHeight || 48) + 32;
-  function fit(nodes = board().nodes) {
+  function fit(nodes = visibleNodes()) {
     const next = fitView(cardBounds(nodes, cardSize), stage.clientWidth, stage.clientHeight, bottomInset(), selected.size && !s.editing ? (contextTools.offsetHeight || 48) + 24 : 32);
     s.viewport = next || (nodes.length ? s.viewport : { x: 60, y: 60, zoom: 1 });
     transform();
@@ -272,7 +299,7 @@ export default async function (ctx, sdk) {
   function focusView(selectionOnly) {
     if (selectionOnly && !selected.size) return;
     returnViews.set(s.boardId, { ...s.viewport });
-    fit(selectionOnly ? selectedNodes() : board().nodes);
+    fit(selectionOnly ? selectedNodes() : visibleNodes());
     updateSelectionTools();
   }
   function returnView() {
@@ -325,12 +352,14 @@ export default async function (ctx, sdk) {
   }
   async function tidyCanvas(algorithm) {
     await prepareEdit();
-    const operations = arrangeCanvas(board().nodes, board().edges, cardSize, algorithm);
+    const nodes = visibleNodes();
+    if (!nodes.length) return;
+    const operations = arrangeCanvas(nodes, board().edges, cardSize, algorithm);
     if (operations.length) await edit([{ type: 'layout', nodes: operations }], { repaint: false });
     selected.clear();
     render();
     fit();
-    notice.textContent = `${canvasLayouts.find(layout => layout.id === algorithm).label} · 已整理 ${board().nodes.length} 张卡片`;
+    notice.textContent = `${canvasLayouts.find(layout => layout.id === algorithm).label} · 已整理 ${nodes.length} 张卡片`;
   }
   async function stackSelection(position) {
     await prepareEdit();
@@ -434,7 +463,7 @@ export default async function (ctx, sdk) {
   function paintWires() {
     wiresByNode.clear();
     wireSelection = new Set(selected);
-    const nodes = new Map(board().nodes.map(node => [node.id, node])), keep = new Set();
+    const nodes = new Map(visibleNodes().map(node => [node.id, node])), keep = new Set();
     function wire(key, from, to, edge) {
       if (!from || !to) return;
       keep.add(key);
@@ -587,10 +616,11 @@ export default async function (ctx, sdk) {
       right: (-s.viewport.x + stage.clientWidth + margin) / zoom, bottom: (-s.viewport.y + stage.clientHeight + margin) / zoom };
   }
   function viewportNodes() {
-    if (!stage.clientWidth || !stage.clientHeight) { windowBounds = null; return board().nodes; }
+    if (!stage.clientWidth || !stage.clientHeight) { windowBounds = null; return visibleNodes(); }
     const { left, top, right, bottom } = canvasBounds(520);
     windowBounds = { left, top, right, bottom, boardId: s.boardId };
     return board().nodes.filter(node => {
+      if (!matchesFilter(node)) return false;
       const card = cardElements.get(node.id);
       const player = node.type === 'video' && card?.querySelector('video');
       // Keep single-card focus, but a marquee or Ctrl+A must not mount the entire board.
@@ -652,18 +682,28 @@ export default async function (ctx, sdk) {
       renderCanvasCards(true);
     });
   }
+  function refreshFilter() {
+    filterPending = true;
+    render();
+  }
   function render() {
     if (stopped || document.hidden || drag || interactions.size || s.editing) return;
+    filterPending = false;
     syncOverviewMode();
     const restoreFocus = cards.contains(document.activeElement);
-    for (const id of selected) if (!board().nodes.some((n) => n.id === id)) selected.delete(id);
+    if (selected.size) {
+      const ids = new Set(visibleNodes().map(node => node.id));
+      for (const id of selected) if (!ids.has(id)) selected.delete(id);
+    }
     s.renderedTitle = board().title;
     boardTitle.value = s.drafts.get(s.titleDraftId)?.patch.title ?? s.renderedTitle;
     const nextBoards = JSON.stringify([s.boardId, renamingBoardId, s.state.boards.map(({ id, title }) => [id, title])]);
     if (nextBoards !== boardsSignature) { boardsSignature = nextBoards; boardList.replaceChildren(...s.state.boards.map(boardRow)); }
     for (const extension of extensions.values()) extension.refresh?.();
     renderCanvasCards();
-    empty.hidden = board().nodes.length > 0;
+    minimap.refresh(true);
+    empty.hidden = favoritesOnly || board().nodes.length > 0;
+    noFavorites.hidden = !favoritesOnly || board().nodes.some(matchesFilter);
     if (restoreFocus) stage.focus({ preventScroll: true });
     undoButton.disabled = !s.undo.get(s.boardId)?.length;
     redoButton.disabled = !s.redo.get(s.boardId)?.length;
@@ -794,7 +834,7 @@ export default async function (ctx, sdk) {
     const left = event.button === 0, middle = event.button === 1, card = event.target.closest("[data-node]");
     lastPointer = coordinates(event);
     if (!event.target.closest('.studio-reference-row')) clearPasteTarget();
-    const pan = (space && left) || (middle && !card);
+    const pan = (space && left) || middle;
     const output = event.target.closest("[data-output]"), input = event.target.closest("[data-input]");
     if (left && !space && connecting && card) {
       const pair = connectionPair(connecting.mode, connecting.origin, card.dataset.node);
@@ -887,7 +927,7 @@ export default async function (ctx, sdk) {
           width: Math.abs(point.x - drag.start.x) * s.viewport.zoom + "px",
           height: Math.abs(point.y - drag.start.y) * s.viewport.zoom + "px"
         });
-        drag.query ||= selectionIndex(board().nodes, cardSize);
+        drag.query ||= selectionIndex(visibleNodes(), cardSize);
         const hits = drag.query(drag.start, point), changed = [];
         if (drag.extend) for (const id of drag.selected) hits.add(id);
         for (const id of selected) if (!hits.has(id)) { selected.delete(id); changed.push(id); }
@@ -963,6 +1003,7 @@ export default async function (ctx, sdk) {
         if (moves.length) {
           await edit([{ type: 'layout', nodes: moves }], { repaint: false });
           for (const { id, patch } of moves) if (renderedNodes.has(id)) Object.assign(renderedNodes.get(id), patch);
+          minimap.refresh(true);
         }
       } catch (error) {
         render();
@@ -971,6 +1012,7 @@ export default async function (ctx, sdk) {
     } else if (previous.type === "pan" && previous.moved) await saveViewport();
     // Keep the pressed element connected for a normal click. Moving cards already
     // updates their live position, so saving that position must not rebuild media.
+    if (filterPending) return render();
     updateSelectionTools();
     scheduleCanvasWindow(true);
   });
@@ -993,11 +1035,11 @@ export default async function (ctx, sdk) {
     cancelGesture();
   });
   sdk.listen(stage, "wheel", (event) => {
-    const rect = stage.getBoundingClientRect();
     const forceZoom = event.ctrlKey || event.metaKey;
-    if (!forceZoom && event.target.closest("textarea,select,video,.studio-scroll,.studio-context-tools,.studio-bottom-controls")) return;
+    if (!forceZoom && event.target.closest("textarea,select,.studio-context-tools,.studio-bottom-controls")) return;
     event.preventDefault();
     if (drag) return;
+    const rect = stage.getBoundingClientRect();
     zoom(s.viewport.zoom * Math.exp(-event.deltaY * 1e-3), event.clientX - rect.left, event.clientY - rect.top);
   });
   sdk.listen(window, "keydown", safe(async (event) => {
@@ -1023,8 +1065,8 @@ export default async function (ctx, sdk) {
       const group = current.length === 1 ? renderers.get(current[0].type)?.selectionGroup?.(current[0], view) : null;
       if (group?.length) {
         selected.clear();
-        group.forEach(node => selected.add(node.id));
-      } else board().nodes.forEach((n) => selected.add(n.id));
+        group.filter(matchesFilter).forEach(node => selected.add(node.id));
+      } else visibleNodes().forEach((n) => selected.add(n.id));
       updateSelectionTools();
     }
     if ((event.ctrlKey || event.metaKey) && ['z', 'y'].includes(event.key.toLowerCase())) {
@@ -1062,6 +1104,7 @@ export default async function (ctx, sdk) {
   const resizeObserver = typeof window.ResizeObserver === "function" ? new window.ResizeObserver(entries => {
     const resized = entries.map(entry => entry.target.dataset.node).filter(Boolean);
     for (const id of resized) cardSizes.delete(id);
+    minimap.refresh(true);
     placeContextTools(); scheduleCanvasWindow(true);
     if (resized.length) {
       if (drag?.type === 'select') drag.query = null;
@@ -1098,7 +1141,10 @@ export default async function (ctx, sdk) {
     beginInteraction() {
       const token = {};
       interactions.add(token);
-      return () => interactions.delete(token);
+      return () => {
+        interactions.delete(token);
+        if (filterPending) render();
+      };
     },
     field,
     add,
@@ -1139,6 +1185,12 @@ export default async function (ctx, sdk) {
     },
     pointer: () => lastPointer ? { x: lastPointer.x, y: lastPointer.y } : null,
     isOverview: () => overviewMode,
+    setAssetFavorites(ids) {
+      favoritesButton.hidden = false;
+      if (ids.length === favoriteAssetIds.size && ids.every(id => favoriteAssetIds.has(id))) return;
+      favoriteAssetIds = new Set(ids);
+      if (favoritesOnly) refreshFilter();
+    },
     setOverviewEnabled(value) {
       overviewEnabled = Boolean(value);
       if (syncOverviewMode()) render();
@@ -1146,12 +1198,14 @@ export default async function (ctx, sdk) {
     render,
     select(nodeIds) {
       selected.clear();
-      for (const id of nodeIds) if (board().nodes.some(node => node.id === id)) selected.add(id);
+      const ids = new Set(visibleNodes().map(node => node.id));
+      for (const id of nodeIds) if (ids.has(id)) selected.add(id);
       render();
     },
     arrangeNodes,
     refreshCardLayout() {
       cardSizes.clear();
+      minimap.refresh(true);
       updateSelectionTools();
       paintWires();
     },
@@ -1212,6 +1266,14 @@ export default async function (ctx, sdk) {
         return () => {
           extensions.delete(id);
           extension.dispose?.();
+          if (id === 'assets') {
+            favoritesButton.hidden = true;
+            if (favoritesOnly) {
+              favoritesOnly = false;
+              favoritesButton.setAttribute('aria-pressed', 'false');
+              refreshFilter();
+            }
+          }
         };
       });
     }
@@ -1236,6 +1298,7 @@ export default async function (ctx, sdk) {
     if (canvasWindowFrame !== null) window.cancelAnimationFrame(canvasWindowFrame);
     for (const card of cardElements.values()) detachCard(card);
     resizeObserver?.disconnect();
+    minimap.dispose();
     clearTimeout(viewTimer);
   });
   sdk.provide("canvasUI", view);

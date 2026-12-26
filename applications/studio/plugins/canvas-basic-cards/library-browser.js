@@ -1,4 +1,3 @@
-import { createVideoThumbnails } from './library-thumbnails.js'
 import { uploadLibraryFiles } from './library-upload.js'
 
 const DRAG = 'application/x-cordis-library-selection'
@@ -14,7 +13,6 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
   let data = { revision: -1, folders: [], collections: [{ id: 'favorites', name: '收藏', assetIds: [] }], items: {} }
   let stopped = false, loading, queue = Promise.resolve(), clipboard = null, z = 100, saving, indexedAssets, assets = [], indexedRevision = -1, indexedCount = -1, indexedContent = ''
   const windows = new Set(), browsers = new Set(), cleanups = [], selections = new Map(), dialogs = new Set()
-  const thumbnails = createVideoThumbnails(document)
   const channel = typeof window.BroadcastChannel === 'function' ? new window.BroadcastChannel('cordis-studio-asset-library') : null
   const listen = (target, type, fn, options) => { target.addEventListener(type, fn, options); const off = () => target.removeEventListener(type, fn, options); cleanups.push(off); return off }
   const assetName = asset => data.items[asset.id]?.name || asset.name || '未命名素材'
@@ -33,6 +31,7 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
   function accept(next) {
     if (stopped || next.revision < data.revision) return
     data = next; refresh()
+    view.setAssetFavorites(data.collections.find(item => item.id === 'favorites')?.assetIds || [])
   }
   async function load() {
     if (loading) return loading
@@ -379,11 +378,12 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
       if (tab.kind !== 'all') folders = []
       return [...folders.map(item => ({ key: 'f:' + item.id, folder: item })), ...filtered.map(asset => ({ key: 'a:' + asset.id, asset }))]
     }
-    function detach(record) { record.release?.(); record.release = null; record.tile.remove() }
+    function stopHoverVideos() { for (const key of mounted) tileCache.get(key)?.stopVideo?.() }
+    function detach(record) { record.stopVideo?.(); record.release?.(); record.release = null; record.tile.remove() }
     function clearPreview(dispose = false) {
       for (const key of mounted) detach(tileCache.get(key))
       mounted.clear()
-      if (dispose) { for (const record of tileCache.values()) record.release?.(); tileCache.clear() }
+      if (dispose) { for (const record of tileCache.values()) { record.stopVideo?.(); record.release?.() } tileCache.clear() }
     }
     function visible() { return !document.hidden && (floating || (!view.sideAssets.hidden && !view.root.classList.contains('sidebar-collapsed'))) }
     function paintSelection() {
@@ -413,6 +413,35 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
           record.placeholder = el('span', { class: 'asset-video-placeholder', 'aria-hidden': true }, '▷')
           record.badge = el('span', { class: 'asset-video-tag' })
           picture.append(record.placeholder, media, record.badge)
+          let previewSession = 0
+          record.stopVideo = () => {
+            previewSession++
+            record.previewing = false
+            const player = record.videoEl
+            if (!player) return
+            player.onplaying = player.onerror = null
+            player.pause()
+            player.hidden = true
+            if (player.hasAttribute('src')) { player.removeAttribute('src'); player.load() }
+          }
+          tile.onpointerenter = () => {
+            if (record.previewing || !tile.isConnected) return
+            const sessionId = ++previewSession
+            let player = record.videoEl
+            if (!player) {
+              player = el('video', { class: 'asset-hover-video', playsInline: true, muted: true, loop: true, preload: 'none', hidden: true, 'aria-hidden': 'true', tabIndex: -1 })
+              player.muted = true
+              record.videoEl = player
+              picture.insertBefore(player, record.badge)
+            }
+            player.onplaying = () => { if (previewSession === sessionId) player.hidden = false }
+            player.onerror = () => { if (previewSession === sessionId) record.stopVideo?.() }
+            record.previewing = true; player.hidden = true
+            if (!player.getAttribute('src')) player.src = session.mediaUrl(item)
+            const playback = player.play?.()
+            playback?.catch?.(() => { if (previewSession === sessionId) record.stopVideo?.() })
+          }
+          tile.onpointerleave = () => record.stopVideo?.()
         } else { media.src = view.imageUrl(item.id, 'small'); picture.append(media) }
         record.star = button('☆', event => {
           event.stopPropagation()
@@ -423,9 +452,9 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
       }
       tile.append(picture, name, detail)
       tile.onclick = event => { if (!event.target.closest('button')) choose(entry.key, event) }
-      tile.ondblclick = event => { if (!event.target.closest('button') && browser.tab().location !== 'trash') activate(entry.key) }
+      tile.ondblclick = event => { if (!event.target.closest('button') && browser.tab().location !== 'trash') { record.stopVideo?.(); activate(entry.key) } }
       tile.oncontextmenu = event => { event.preventDefault(); if (!browser.tab().selected.has(entry.key)) choose(entry.key, {}); showMenu(event.clientX, event.clientY) }
-      tile.ondragstart = event => { if (!browser.tab().selected.has(entry.key)) choose(entry.key, {}); beginDrag(event, selectedParts(browser.tab())) }
+      tile.ondragstart = event => { record.stopVideo?.(); if (!browser.tab().selected.has(entry.key)) choose(entry.key, {}); beginDrag(event, selectedParts(browser.tab())) }
       tile.ondragend = () => selections.clear()
       if (entry.folder) dropTarget(tile, () => 'folder:' + item.id)
       return record
@@ -445,6 +474,7 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
       const first = Math.max(0, Math.floor(grid.scrollTop / rowHeight) - 2), last = Math.min(totalRows, Math.ceil((grid.scrollTop + height) / rowHeight) + 2)
       const range = [first, last, columns, browser.size, width, browser.compact].join(':')
       if (!force && renderedRange === range) return
+      if (renderedRange) stopHoverVideos()
       renderedRange = range
       const shown = entries.slice(first * columns, last * columns), keys = new Set(shown.map(entry => entry.key))
       for (const key of mounted) if (!keys.has(key)) { detach(tileCache.get(key)); mounted.delete(key) }
@@ -468,7 +498,7 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
         if (star) { star.textContent = favorites.has(item.id) ? '★' : '☆'; star.title = favorites.has(item.id) ? '取消收藏' : '收藏' }
         if (record.video) {
           record.badge.textContent = '▷ ' + Number(item.duration || 0).toFixed(1) + 's'
-          if (!media.getAttribute('src') && !record.release) record.release = thumbnails.request(session.mediaUrl(item), src => {
+          if (!media.getAttribute('src') && !record.release) record.release = session.requestVideoPoster(item, src => {
             if (!src) return
             media.src = src; media.hidden = false; record.placeholder.hidden = true
           })
@@ -488,7 +518,7 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
     }
     function scheduleGrid() { if (!browser.frame) browser.frame = window.requestAnimationFrame(() => { browser.frame = null; renderGrid() }) }
     browser.repaint = () => renderGrid()
-    grid.onscroll = () => { browser.tab().scroll = grid.scrollTop; scheduleGrid(); persist() }
+    grid.onscroll = () => { browser.tab().scroll = grid.scrollTop; stopHoverVideos(); scheduleGrid(); persist() }
     grid.oncontextmenu = event => { event.preventDefault(); if (!event.target.closest('[data-key]')) showMenu(event.clientX, event.clientY) }
     grid.addEventListener('wheel', event => { if (!event.ctrlKey) return; event.preventDefault(); event.stopPropagation(); setSize(browser.size + (event.deltaY < 0 ? 12 : -12)) }, { passive: false })
     function setSize(size) {
@@ -507,6 +537,7 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
     }
     function relayout(change) {
       const topItem = Math.floor(grid.scrollTop / rowHeight) * columns, fraction = (grid.scrollTop % rowHeight) / rowHeight
+      stopHoverVideos()
       change(); measureGrid()
       canvas.style.height = Math.max(Math.ceil(entries.length / columns) * rowHeight, 80) + 'px'
       grid.scrollTop = (Math.floor(topItem / columns) + fraction) * rowHeight; browser.tab().scroll = grid.scrollTop
@@ -518,6 +549,7 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
     kind.onchange = () => { browser.tab().kind = kind.value; updateEntries(true); persist() }
     sort.onchange = () => { browser.tab().sort = sort.value; updateEntries(true); persist() }
     function updateEntries(reset = false) {
+      stopHoverVideos()
       entries = matching(); const tab = browser.tab(), keys = new Set(entries.map(item => item.key))
       for (const [key, record] of tileCache) {
         if (key.startsWith('a:') ? !session.state.assets[key.slice(2)] : !data.folders.some(item => item.id === key.slice(2))) {
@@ -658,6 +690,6 @@ export function createLibraryBrowser(ctx, sdk, view, session, storeAsset) {
   if (channel) listen(channel, 'message', sync)
   const timer = setInterval(() => { if (!document.hidden && (windows.size || !view.sideAssets.hidden)) void api('/revision').then(result => { if (result.revision !== data.revision) return load() }).catch(() => {}) }, 2500)
   void load().catch(error => sdk.toast(error.message))
-  view.extend(ctx, 'assets', { refresh, dispose() { stopped = true; clearTimeout(saving); clearInterval(timer); for (const dialog of dialogs) dialog.close(); for (const off of cleanups) off(); channel?.close(); thumbnails.dispose(); for (const browser of [...browsers]) browser.destroy(); expand.remove(); upload.remove(); view.assetsList.hidden = false; view.assetsTools.hidden = false } })
+  view.extend(ctx, 'assets', { refresh, dispose() { stopped = true; clearTimeout(saving); clearInterval(timer); for (const dialog of dialogs) dialog.close(); for (const off of cleanups) off(); channel?.close(); for (const browser of [...browsers]) browser.destroy(); expand.remove(); upload.remove(); view.assetsList.hidden = false; view.assetsTools.hidden = false } })
   return { open, refresh, load }
 }

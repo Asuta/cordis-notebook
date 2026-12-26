@@ -1,6 +1,6 @@
 import { createModelCatalog } from './model-catalog-ui.js'
 import { createModelForm } from './model-form.js'
-import { createReferenceUI } from './references-ui.js'
+import { createReferenceUI, releaseReferencePosters } from './references-ui.js'
 import { createLibraryUI } from './library-ui.js'
 import { createCardLayout } from './card-layout.js'
 import { createPromptOptimizer } from './prompt-optimizer.js'
@@ -66,6 +66,7 @@ export default function (ctx, sdk) {
   view.empty.insertBefore(createFirst, view.empty.querySelector('small'))
   ctx.effect(() => () => createFirst.remove())
   view.register(ctx, { id: 'generator', label: '生成卡片', icon: '✦', input: true, height: 720,
+    detachCard(node, card) { releaseReferencePosters(card) },
     overviewKey(node) { return [overviewAssetIds(node), latestJob(node)?.status] },
     renderOverview(node, card) {
       const provider = selectedProvider(node), job = latestJob(node)
@@ -108,6 +109,15 @@ export default function (ctx, sdk) {
       const providers = providersNow(), provider = selectedProvider(node)
       let updateRun = () => {}
       const body = el('div', { class: 'studio-generator-body studio-scroll' })
+      card.onwheel = event => {
+        if (event.ctrlKey || event.metaKey) return
+        event.stopPropagation()
+        // Keep native scrolling inside the form, including nested prompt and reference fields.
+        if (body.contains(event.target)) return
+        event.preventDefault()
+        const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? body.clientHeight : 1
+        body.scrollTop += event.deltaY * unit
+      }
       const folded = el('section', { class: 'studio-collapsed-parameters', hidden: true }); folded.append(el('strong', {}, '已收起参数'))
       card.classList.add('studio-catalog-generator')
       const favorite = button('☆', () => library.favoriteCard(node), 'studio-favorite-card'); favorite.setAttribute('aria-label', '收藏生成卡片'); card.querySelector('.studio-card-head').append(favorite)

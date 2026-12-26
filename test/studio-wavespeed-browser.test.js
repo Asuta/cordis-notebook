@@ -232,13 +232,17 @@ test('画布浏览器：上传与连线参考共同排序、首尾帧、原任�
   const submitted = mock.requests.find(r => r.body).body
   assert.equal(submitted.start_image, mock.origin + '/media/1'); assert.equal(submitted.end_image, mock.origin + '/media/2')
   const result = state.boards[0].nodes.find(n => n.jobId === jobId), player = resultCard.locator('video')
-  await until(() => player.evaluate(video => video.readyState >= 2 && video.videoWidth === 64))
   await frame.getByRole('button', { name: '适应画布', exact: true }).click()
+  await until(() => player.evaluate(video => !!video.poster), '未显示视频封面')
+  assert.equal(await player.getAttribute('src'), null, '只显示封面时播放器不加载原视频')
   const downloadEvent = page.waitForEvent('download')
   await resultCard.getByRole('link', { name: '下载视频', exact: true }).click()
   const download = await downloadEvent
   assert.match(download.suggestedFilename(), /\.mp4$/); assert.equal(await download.failure(), null)
-  await player.evaluate(async video => { video.dataset.continuity = 'same-player'; video.muted = true; video.loop = true; video.currentTime = 0; await video.play() })
+  await player.evaluate(video => { video.dataset.continuity = 'same-player'; video.muted = true; video.loop = true })
+  await resultCard.locator('.studio-video-surface').hover()
+  await resultCard.locator('.studio-video-play').click()
+  await until(() => player.evaluate(video => video.readyState >= 2 && video.videoWidth === 64 && !video.paused))
   const before = await player.evaluate(video => video.currentTime)
   await edit([{ type: 'add', node: { id: 'background', type: 'text', text: '后台更新', x: 900, y: 0 } }])
   await frame.locator('[data-node="background"]').waitFor()
@@ -252,6 +256,284 @@ test('画布浏览器：上传与连线参考共同排序、首尾帧、原任�
   const final = await call('studio_jobs')
   assert.equal(final.jobs[0].status, 'succeeded'); assert.equal(final.assets[result.assetId].kind, 'video')
   assert.deepEqual(mock.errors, []); assert.deepEqual(errors, [])
+})
+
+test('参考图拖到画布复用素材，保留卡内参考和连线，可单步撤销', { skip: !enabled, timeout: 30000 }, async t => {
+  const { page, frame, card, request, errors } = await fixture(t, async ({ edit, request, mock }) => {
+    const upload = name => request('/upload', { name, base64: mock.png.toString('base64') })
+    const inside = await upload('卡内图'), linked = await upload('连线图')
+    await edit([
+      { type: 'add', node: { id: 'source', type: 'image', assetId: linked.id, x: 0, y: 0 } },
+      { type: 'add', node: { id: 'g', type: 'generator', provider: 'wavespeed', model: 'mock/video', x: 330, y: 0, references: [{ id: 'inside', assetId: inside.id }] } },
+      { type: 'connect', id: 'connected', from: 'source', to: 'g' },
+    ])
+  })
+  await card.getByLabel('参数 duration', { exact: true }).waitFor()
+  const stage = frame.locator('.studio-stage'), thumbs = card.locator('.studio-reference-thumb')
+  const before = await request(), board = before.boards[0]
+  const assets = [board.nodes.find(n => n.id === 'g').references[0].assetId, board.nodes.find(n => n.id === 'source').assetId]
+  await thumbs.first().dragTo(thumbs.last())
+  for (const [index, assetId] of assets.entries()) {
+    const targetPosition = { x: 920, y: 150 + index * 280 }
+    await thumbs.nth(index).dragTo(stage, { targetPosition })
+    await until(async () => (await request()).boards[0].nodes.length === 3, '拖出参考图没有创建图片卡片')
+    const after = await request(), current = after.boards[0], added = current.nodes.find(n => n.id !== 'source' && n.id !== 'g')
+    assert.equal(added.type, 'image'); assert.equal(added.assetId, assetId)
+    assert.deepEqual(Object.keys(after.assets).sort(), Object.keys(before.assets).sort())
+    assert.deepEqual(current.edges, board.edges)
+    assert.deepEqual(current.nodes.find(n => n.id === 'g'), board.nodes.find(n => n.id === 'g'))
+    assert.equal(await frame.locator('.studio-viewer').evaluate(el => el.open), false)
+    const box = await frame.locator('[data-node="' + added.id + '"]').boundingBox(), bounds = await stage.boundingBox()
+    assert.ok(Math.abs(box.x - bounds.x - targetPosition.x) < 3 && Math.abs(box.y - bounds.y - targetPosition.y) < 3)
+    await page.keyboard.press('Control+z')
+    await until(async () => (await request()).boards[0].nodes.length === 2, '未能单步撤销拖出图片')
+  }
+  assert.deepEqual(errors, [])
+})
+
+test('生成结果卡片可独立收藏素材到素材库并同步星标', { skip: !enabled, timeout: 30000 }, async t => {
+  let generated
+  const { page, frame, ready, request, errors } = await fixture(t, async ({ request, edit }) => {
+    await edit([{ type: 'add', node: { id: 'g', type: 'generator', provider: 'wavespeed', model: 'mock/image', prompt: '收藏素材验收', x: 0, y: 0 } }])
+    await request('/providers/wavespeed/model?id=' + encodeURIComponent('mock/image'))
+    const board = (await request()).boards[0]
+    await request('/generate', { boardId: board.id, nodeId: 'g', revision: board.revision, requestId: crypto.randomUUID() })
+    let state
+    await until(async () => { state = await request(); return state.jobs[0]?.status === 'succeeded' }, '图片生成未完成', 12000)
+    generated = state.boards[0].nodes.find(node => node.jobId === state.jobs[0].id)
+  })
+  await frame.getByRole('button', { name: '适应画布', exact: true }).click()
+  const resultCard = frame.locator('[data-node="' + generated.id + '"]'), assetFavorite = resultCard.locator('.studio-favorite-asset')
+  await assetFavorite.waitFor()
+  assert.equal(await assetFavorite.textContent(), '收藏')
+  assert.equal(await assetFavorite.getAttribute('aria-label'), '收藏素材到素材库')
+  assert.equal(await resultCard.locator('.studio-favorite-result').textContent(), '☆')
+  await assetFavorite.click()
+  await until(async () => (await request('/asset-library')).collections.find(item => item.id === 'favorites').assetIds.includes(generated.assetId))
+  assert.equal(await assetFavorite.textContent(), '已收藏')
+  assert.equal(await assetFavorite.getAttribute('aria-label'), '取消素材库收藏')
+  assert.equal(await resultCard.locator('.studio-favorite-result').textContent(), '☆', '素材收藏与生成结果收藏互不影响')
+  await frame.locator('.studio-sidebar-tab[data-side-page=assets]').click()
+  const tile = frame.locator('.asset-sidebar .asset-tile:has(img[src*="' + generated.assetId + '"])')
+  await tile.waitFor()
+  await until(async () => await tile.locator('.asset-star').textContent() === '★', '素材库星标未随结果卡片收藏更新')
+  await tile.locator('.asset-star').click()
+  await until(async () => !(await request('/asset-library')).collections.find(item => item.id === 'favorites').assetIds.includes(generated.assetId))
+  await until(async () => await assetFavorite.textContent() === '收藏', '素材库取消收藏未同步回结果卡片')
+  await assetFavorite.click()
+  await until(async () => await assetFavorite.textContent() === '已收藏')
+  await page.reload(); await ready()
+  await until(async () => await assetFavorite.textContent() === '已收藏', '刷新后结果卡片未恢复素材库收藏状态')
+  assert.ok((await request('/asset-library')).collections.find(item => item.id === 'favorites').assetIds.includes(generated.assetId))
+  const filter = frame.getByRole('button', { name: '只看收藏', exact: true })
+  const source = frame.locator('[data-node="g"]'), wire = frame.locator('.studio-result-wire')
+  await filter.click()
+  assert.equal(await filter.getAttribute('aria-pressed'), 'true')
+  await source.waitFor({ state: 'detached' })
+  assert.equal(await wire.count(), 0)
+  await assetFavorite.click()
+  await resultCard.waitFor({ state: 'detached' })
+  await frame.getByText('当前画板没有已收藏的素材', { exact: false }).waitFor()
+  await frame.locator('.studio-sidebar-tab[data-side-page=assets]').click()
+  await until(async () => await tile.locator('.asset-star').textContent() === '☆')
+  await tile.locator('.asset-star').click()
+  await resultCard.waitFor()
+  assert.equal(await source.count(), 0)
+  await filter.click()
+  await source.waitFor()
+  await wire.waitFor({ state: 'attached' })
+  assert.deepEqual(errors, [])
+})
+
+test('画布中键在卡片和参考行上拖动画布，不移动卡片', { skip: !enabled, timeout: 30000 }, async t => {
+  const { page, frame, card, request, errors } = await fixture(t, async ({ request, edit, mock }) => {
+    const image = await request('/upload', { name: '中键图片.png', base64: mock.png.toString('base64') })
+    await edit([
+      { type: 'add', node: { id: 'g', type: 'generator', provider: 'wavespeed', model: 'mock/video', references: [{ id: 'inside', assetId: image.id }], x: 0, y: 0 } },
+      { type: 'add', node: { id: 'pic', type: 'image', assetId: image.id, title: '中键图片', x: 520, y: 0 } },
+    ])
+  })
+  const detail = card.locator('.studio-reference-detail').first(), pic = frame.locator('[data-node=pic]')
+  await detail.waitFor(); await pic.waitFor()
+  await frame.getByRole('button', { name: '适应画布', exact: true }).click()
+  const world = frame.locator('.studio-world')
+  const transform = () => world.evaluate(el => {
+    const matrix = new DOMMatrix(getComputedStyle(el).transform)
+    return { x: matrix.e, y: matrix.f }
+  })
+  const middleDrag = async (locator, dx, dy) => {
+    const before = await transform(), box = await locator.boundingBox()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down({ button: 'middle' })
+    await page.mouse.move(box.x + box.width / 2 + dx, box.y + box.height / 2 + dy, { steps: 6 })
+    await page.mouse.up({ button: 'middle' })
+    await until(async () => {
+      const now = await transform()
+      return Math.abs(now.x - before.x - dx) < 3 && Math.abs(now.y - before.y - dy) < 3
+    }, '中键拖动没有平移画布')
+  }
+  const originalPositions = await Promise.all([card, pic].map(node => node.evaluate(el => ({ left: el.style.left, top: el.style.top }))))
+  await middleDrag(pic.locator('.studio-media-content img'), 70, 45)
+  await middleDrag(detail, 60, 35)
+  assert.deepEqual(await Promise.all([card, pic].map(node => node.evaluate(el => ({ left: el.style.left, top: el.style.top })))), originalPositions, '中键拖动不应移动卡片')
+  const saved = (await request()).boards[0].nodes
+  assert.deepEqual(saved.map(({ id, x, y }) => ({ id, x, y })), [{ id: 'g', x: 0, y: 0 }, { id: 'pic', x: 520, y: 0 }])
+  assert.deepEqual(errors, [])
+})
+
+test('画布滚轮：图片和视频缩放画布，生成卡只滚动参数', { skip: !enabled, timeout: 30000 }, async t => {
+  const { page, frame, card, errors } = await fixture(t, async ({ request, edit, mock }) => {
+    const image = await request('/upload', { name: '图片', base64: mock.png.toString('base64') })
+    const video = await request('/import', { path: resolve('test/fixtures/studio-media/last-frame.webm') })
+    await edit([
+      { type: 'add', node: { id: 'pic', type: 'image', assetId: image.id, x: 0, y: 0 } },
+      { type: 'add', node: { id: 'clip', type: 'video', assetId: video.id, x: 350, y: 0 } },
+      { type: 'add', node: { id: 'g', type: 'generator', provider: 'wavespeed', model: 'mock/image', x: 740, y: 0 } },
+    ])
+  })
+  await card.getByLabel('参数 steps', { exact: true }).waitFor()
+  await frame.getByRole('button', { name: '适应画布', exact: true }).click()
+  const zoom = () => frame.locator('.studio-world').evaluate(el => new DOMMatrix(getComputedStyle(el).transform).a)
+  const initial = await zoom()
+  await frame.locator('.studio-image .studio-media-content img').hover()
+  await page.mouse.wheel(0, 120)
+  await until(async () => await zoom() < initial, '图片上滚轮没有缩小画布')
+  const smaller = await zoom()
+  await frame.locator('.studio-video-surface .studio-media-content').hover()
+  await page.mouse.wheel(0, -120)
+  await until(async () => await zoom() > smaller, '视频上滚轮没有放大画布')
+  const current = await zoom(), body = card.locator('.studio-generator-body')
+  await body.hover({ position: { x: 100, y: 6 } })
+  await page.mouse.wheel(0, 120)
+  await until(() => body.evaluate(el => el.scrollTop > 0), '生成参数没有滚动')
+  await card.locator('.studio-card-head').hover()
+  await page.mouse.wheel(0, -240)
+  await until(() => body.evaluate(el => el.scrollTop === 0), '生成卡标题上的滚轮没有滚动参数')
+  assert.equal(await zoom(), current)
+  assert.deepEqual(errors, [])
+})
+
+test('画布视频循环：先设 B 刷新后从开头循环，补设 A 后回到 A', { skip: !enabled, timeout: 30000 }, async t => {
+  const { page, frame, request, ready, errors } = await fixture(t, async ({ request, edit }) => {
+    const clip = await request('/import', { path: resolve('test/fixtures/studio-media/sample.webm') })
+    await edit([{ type: 'add', node: { id: 'clip', type: 'video', assetId: clip.id, x: 0, y: 0 } }])
+  })
+  const card = frame.locator('[data-node=clip]'), video = card.locator('video')
+  const seek = async value => {
+    await card.locator('.studio-video-surface').hover()
+    await card.locator('.studio-video-progress input').fill(String(value))
+    await until(() => video.evaluate((v, ratio) => v.readyState >= 2 && v.paused && Math.abs(v.currentTime / v.duration - ratio) < .01, value / 1000))
+  }
+  const checkPlayback = async (from, to) => {
+    await card.locator('.studio-video-surface').hover()
+    await card.locator('.studio-video-play').click()
+    await until(() => video.evaluate((v, end) => !v.paused && v.currentTime > end - .3, to))
+    await until(() => video.evaluate((v, start) => !v.paused && v.currentTime >= start - .02 && v.currentTime < start + .3, from), '没有回到循环起点', 1000)
+    await card.locator('.studio-video-play').click()
+  }
+  await seek(500)
+  await card.locator('.studio-video-loop-points').click()
+  await card.locator('.studio-video-point-b').click()
+  await until(async () => (await request()).boards[0].nodes[0].loopB === 1.5)
+  assert.equal(await video.evaluate(v => v.paused), true)
+  await page.reload(); await ready()
+  assert.equal(await card.locator('.studio-video-loop').getAttribute('aria-pressed'), 'true')
+  await checkPlayback(0, 1.5)
+  await seek(200)
+  await card.locator('.studio-video-loop-points').click()
+  await card.locator('.studio-video-point-a').click()
+  await checkPlayback(.6, 1.5)
+  await card.locator('.studio-video-point-clear').click()
+  await seek(700)
+  await card.locator('.studio-video-point-a').click()
+  await checkPlayback(2.1, 3)
+  assert.deepEqual(errors, [])
+})
+
+test('画布视频控制栏仅在悬停卡片时显示，不遮挡未悬停的视频', { skip: !enabled, timeout: 30000 }, async t => {
+  const { page, frame, errors } = await fixture(t, async ({ request, edit }) => {
+    const clip = await request('/import', { path: resolve('test/fixtures/studio-media/sample.webm') })
+    await edit([{ type: 'add', node: { id: 'clip', type: 'video', assetId: clip.id, x: 300, y: 100 } }])
+  })
+  const card = frame.locator('[data-node=clip]'), controls = card.locator('.studio-video-controls'), panel = card.locator('.studio-video-loop-panel')
+  const visibility = locator => locator.evaluate(el => {
+    const style = getComputedStyle(el)
+    return { opacity: style.opacity, pointerEvents: style.pointerEvents }
+  })
+  await controls.waitFor({ state: 'attached' })
+  await page.mouse.move(5, 5)
+  await until(async () => {
+    const s = await visibility(controls)
+    return s.opacity === '0' && s.pointerEvents === 'none'
+  }, '未悬停视频卡片时控制栏仍可见或拦截点击')
+  const box = await card.boundingBox()
+  await page.mouse.move(box.x + box.width / 2, box.y + 20)
+  await until(async () => {
+    const s = await visibility(controls)
+    return s.opacity === '1' && s.pointerEvents === 'auto'
+  }, '悬停视频卡片时控制栏未显示')
+  await card.locator('.studio-video-loop-points').click()
+  await until(async () => {
+    const s = await visibility(panel)
+    return s.opacity === '1'
+  }, '悬停时 A-B 面板未显示')
+  await page.mouse.move(5, 5)
+  await until(async () => {
+    const s = await visibility(panel)
+    return s.opacity === '0'
+  }, '离开视频卡片后 A-B 面板仍遮挡画面')
+  await card.locator('.studio-video-surface').hover()
+  await card.locator('.studio-video-progress input').hover()
+  await until(async () => (await visibility(controls)).opacity === '1', '悬停进度条时控制栏未显示')
+  await page.mouse.move(5, 5)
+  await until(async () => (await visibility(controls)).opacity === '0', '离开视频卡片后控制栏仍显示')
+  assert.deepEqual(errors, [])
+})
+
+test('画布视频尾帧：重复卡片共享封面，刷新不请求视频，首次拖动进度可定位', { skip: !enabled, timeout: 30000 }, async t => {
+  let clip
+  const { page, frame, ready, errors } = await fixture(t, async ({ request, edit }) => {
+    clip = await request('/import', { path: resolve('test/fixtures/studio-media/last-frame.webm') })
+    await edit([0, 1].map(i => ({ type: 'add', node: { id: 'clip' + i, type: 'video', assetId: clip.id, x: i * 390, y: 0 } })))
+  })
+  const players = frame.locator('.studio-video-surface video'), path = '/api/studio/videos/' + clip.id
+  await until(() => players.evaluateAll(items => items.length === 2 && items.every(v => v.poster && v.poster === items[0].poster && !v.src)))
+  await until(async () => (await page.request.get(new URL(path + '/poster.webp', page.url()).href)).status() === 200, '封面未落盘')
+  const requests = []
+  page.on('request', req => { if (new URL(req.url()).pathname === path) requests.push(req.url()) })
+  await page.reload(); await ready()
+  await until(() => players.evaluateAll(items => items.length === 2 && items.every(v => v.poster.endsWith('/poster.webp'))))
+  const zoom = frame.getByLabel('画布缩放', { exact: true })
+  await zoom.selectOption('15')
+  const overviewCovers = frame.locator('.studio-card.is-overview.studio-video .studio-overview-video-cover')
+  await until(() => overviewCovers.evaluateAll(items => items.length === 2 && items.every(img =>
+    img.currentSrc.endsWith('/poster.small.webp') && img.naturalWidth === 64 && img.getBoundingClientRect().height > 0)), '低倍率总览没有显示小尺寸视频封面')
+  assert.equal(await frame.locator('.studio-card.is-overview.studio-video video').count(), 0, '低倍率下封面使用静态图片，不创建播放器')
+  assert.equal(requests.length, 0, '加载已缓存封面不应重新请求视频')
+  await zoom.selectOption('100')
+  await until(() => players.evaluateAll(items => items.length === 2 && items.every(v => v.poster.endsWith('/poster.webp'))))
+  const blue = await players.first().evaluate(async video => {
+    const image = new Image(); image.src = video.poster; await image.decode()
+    const ctx = document.createElement('canvas').getContext('2d'); ctx.drawImage(image, 0, 0)
+    return ctx.getImageData(10, 10, 1, 1).data[2]
+  })
+  assert.ok(blue > 220, '仅最后一帧为蓝色')
+  assert.equal(requests.length, 0, '读取缓存封面不应请求视频')
+  const surface = frame.locator('[data-node=clip1] .studio-media-content')
+  await surface.click()
+  await until(() => players.last().evaluate(v => !v.paused && v.readyState >= 2))
+  assert.ok(await players.last().evaluate(v => v.disablePictureInPicture && v.disableRemotePlayback && !v.matches(':hover')), '悬停由卡片接收，不触发原生视频浮层')
+  await surface.click()
+  assert.ok(await players.last().evaluate(v => v.paused && !v.ended))
+  const box = await surface.boundingBox()
+  await page.mouse.move(box.x + 40, box.y + 40); await page.mouse.down()
+  await page.mouse.move(box.x + 90, box.y + 60, { steps: 4 }); await page.mouse.up()
+  await until(async () => (await surface.boundingBox()).x > box.x + 30)
+  assert.ok(await players.last().evaluate(v => v.paused), '拖动卡片不应触发播放')
+  await frame.locator('[data-node=clip0] .studio-video-surface').hover()
+  await frame.locator('[data-node=clip0] .studio-video-progress input').fill('500')
+  await until(() => players.first().evaluate(v => v.readyState >= 2 && v.paused && Math.abs(v.currentTime - .5) < .02))
+  assert.deepEqual(errors, [])
 })
 
 test('画布并行浏览器：三次点击直接并发生成，刷新、暂停、乱序成功与失败互不影响', { skip: !enabled, timeout: 65000 }, async t => {

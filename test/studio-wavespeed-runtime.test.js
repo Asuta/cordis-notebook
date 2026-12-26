@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import sharp from 'sharp'
 import { createHost } from '../server/server.js'
 import { videoMetadata } from '../applications/studio/plugins/canvas/video.js'
 import { createStore } from './helpers/studio-fixture.js'
@@ -30,7 +31,7 @@ test('完整 WaveSpeed HTTP：目录、分块视频、混合参考、结果卡�
   try {
     for (const [provider, file, value] of [
       ['image-provider-wavespeed', 'wavespeed-private.json', mock.config],
-      ['image-provider-pixel', 'pixel-private.json', { baseUrl: mock.origin, apiKey: 'mock-key', model: 'mock' }],
+      ['image-provider-pixel', 'pixel-private.json', { baseUrl: mock.origin, apiKey: 'mock-key', model: 'gpt-image-2' }],
     ]) {
       const path = join(dir, 'apps/studio/plugin-data', provider); await mkdir(path, { recursive: true }); await writeFile(join(path, file), JSON.stringify(value))
     }
@@ -57,6 +58,15 @@ test('完整 WaveSpeed HTTP：目录、分块视频、混合参考、结果卡�
     const videoPath = join(dir, 'input.webm'); await writeFile(videoPath, await videoFixture('webm'))
     const imported = await request('/import', { path: videoPath }); assert.equal(imported.mimeType, 'video/webm')
     const path = '/videos/' + video.id
+    const posterPath = path + '/poster.webp', poster = await sharp(mock.png).resize(640, 360).webp().toBuffer()
+    const summary = await request('/summary')
+    assert.equal((await raw(posterPath)).status, 204)
+    assert.equal((await raw(path + '/poster.small.webp')).status, 204)
+    assert.equal((await raw(posterPath, { base64: mock.png.toString('base64') })).status, 400)
+    await request(posterPath, { base64: poster.toString('base64') })
+    const small = await sharp(Buffer.from(await (await raw(path + '/poster.small.webp')).arrayBuffer())).metadata()
+    assert.deepEqual([small.width, small.height], [240, 135])
+    assert.deepEqual(await request('/summary'), summary, '封面写入不能触发画布同步')
     const range = await raw(path, undefined, { Range: 'bytes=0-63' })
     assert.equal(range.status, 206); assert.equal(range.headers.get('content-range'), 'bytes 0-63/' + mock.mp4.length)
     assert.deepEqual(Buffer.from(await range.arrayBuffer()), mock.mp4.subarray(0, 64))
@@ -92,6 +102,7 @@ test('完整 WaveSpeed HTTP：目录、分块视频、混合参考、结果卡�
     await app.close(); app = undefined
     mock.state.complete = true
     app = await createHost({ port: 0, dataDir: dir, locationRoot: dir, initialApplication: 'studio' })
+    assert.deepEqual(Buffer.from(await (await raw(posterPath)).arrayBuffer()), poster, '重启后应复用已保存的封面')
     await until(async () => { lastState = await request(''); return lastState.jobs[1].status === 'succeeded' })
     assert.equal(lastState.jobs[1].remote.taskId, secondId)
     assert.equal(mock.requests.filter(r => r.method === 'POST' && r.url.startsWith('/api/v3/mock/')).length, 2)

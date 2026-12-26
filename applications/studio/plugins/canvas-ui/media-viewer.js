@@ -2,7 +2,8 @@ export function createMediaViewer({ ctx, s, el, button, root }) {
   const viewer = el('dialog', { class: 'studio-viewer', 'aria-label': '媒体放大预览' })
   const stage = el('div', { class: 'studio-viewer-stage', 'aria-label': '媒体预览区域' })
   const image = el('img', { alt: '图片预览', draggable: false })
-  const video = el('video', { controls: true, playsInline: true, preload: 'metadata', hidden: true, 'aria-label': '视频预览' })
+  const video = el('video', { controls: true, playsInline: true, preload: 'metadata', loop: true, hidden: true, 'aria-label': '视频预览' })
+  let releasePoster
   const zoomLabel = el('span', { class: 'studio-viewer-zoom' }, '100%')
   const title = el('span', { class: 'studio-viewer-title' })
   const resolution = el('span', { class: 'studio-viewer-resolution' })
@@ -75,23 +76,27 @@ export function createMediaViewer({ ctx, s, el, button, root }) {
     download.href = isVideo ? s.mediaUrl(asset) : s.imageUrl(asset.id, false)
     const extension = isVideo ? asset.extension || 'mp4' : 'png', filename = asset.name || (isVideo ? '视频' : '图片')
     download.download = filename.toLowerCase().endsWith('.' + extension) ? filename : filename + '.' + extension
+    releasePoster?.(); video.removeAttribute('poster')
+    if (!viewer.open) viewer.showModal()
     if (isVideo) {
-      image.removeAttribute('src'); video.src = s.mediaUrl(asset); video.load()
+      image.removeAttribute('src'); video.loop = true; video.src = s.mediaUrl(asset); video.load()
+      releasePoster = s.watchVideoPoster(video, asset)
+      const playback = video.play?.()
+      playback?.catch?.(() => {})
     } else {
       video.pause(); video.removeAttribute('src'); video.load()
       image.src = s.imageUrl(asset.id, false); image.alt = asset.name || '图片预览'
     }
-    if (!viewer.open) viewer.showModal()
     reset()
     if (!isVideo && image.complete && image.naturalWidth) fit()
   }
 
-  viewer.onclose = () => { state.drag = null; stage.classList.remove('grabbing'); video.pause() }
+  viewer.onclose = () => { state.drag = null; stage.classList.remove('grabbing'); video.pause(); releasePoster?.() }
   viewer.onclick = event => {
     if (event.target !== viewer) return
     const rect = viewer.getBoundingClientRect()
     if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) viewer.close()
   }
-  ctx.effect(() => () => { video.pause(); video.removeAttribute('src'); viewer.remove() })
+  ctx.effect(() => () => { releasePoster?.(); video.pause(); video.removeAttribute('src'); viewer.remove() })
   return { open }
 }

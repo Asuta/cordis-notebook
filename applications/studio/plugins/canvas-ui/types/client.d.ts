@@ -40,6 +40,7 @@ export interface CanvasUI {
   extend(owner: Context, id: string, extension: { refresh?(): void; card?(node: CanvasNode, card: HTMLElement, view: CanvasUI): void; dispose?(): void }): () => unknown
   render(): void
   isOverview(): boolean
+  setAssetFavorites(ids: readonly string[]): void
   setOverviewEnabled(value: boolean): void
   board(): CanvasBoard
   boardId(): string

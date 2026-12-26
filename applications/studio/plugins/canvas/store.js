@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -15,22 +15,32 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
   const file = join(directory, 'studio.json')
   let instance = randomUUID()
   const smallImageJobs = new Map()
+  const posterJobs = new Map()
+  function posterPath(id) {
+    if (!/^[a-f0-9-]{36}$/.test(id) || state.assets[id]?.kind !== 'video') throw Object.assign(Error('视频不存在'), { status: 404 })
+    return join(directory, 'videos', id + '.last.webp')
+  }
   let state, revision = 0
   try { state = JSON.parse(await readFile(file, 'utf8')) }
   catch (error) { if (error.code !== 'ENOENT') throw error; state = { version: 1, boards: [newBoard('我的灵感画板')], assets: {}, jobs: [] } }
   if (state.version !== 1 || !Array.isArray(state.boards) || !state.assets || !Array.isArray(state.jobs)) throw Error('画布数据无效，原文件已保留')
   for (const board of state.boards) validateBoard(board, state.assets, types)
   await writeSnapshot(file, JSON.stringify(state, null, 2))
-  async function smallImage(id) {
-    const path = join(directory, 'images', id + '.small.webp')
-    try { return await readFile(path) }
-    catch (error) { if (error.code !== 'ENOENT') throw error }
+  async function writeThumbnail(path, bytes) {
+    const tmp = path + '.' + randomUUID() + '.tmp'
+    try { await writeFile(tmp, bytes); await rename(tmp, path) }
+    finally { await rm(tmp, { force: true }) }
+  }
+  async function smallImage(id, sourcePath = join(directory, 'images', id + '.webp')) {
     let task = smallImageJobs.get(id)
     if (!task) {
       task = (async () => {
-        const source = await readFile(join(directory, 'images', id + '.webp'))
+        const path = sourcePath.replace(/\.webp$/, '.small.webp')
+        try { return await readFile(path) }
+        catch (error) { if (error.code !== 'ENOENT') throw error }
+        const source = await readFile(sourcePath)
         const bytes = await sharp(source).resize({ width: 240, height: 240, fit: 'inside', withoutEnlargement: true }).webp({ quality: 72 }).toBuffer()
-        await writeFile(path, bytes)
+        await writeThumbnail(path, bytes)
         return bytes
       })()
       smallImageJobs.set(id, task)
@@ -209,6 +219,25 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
       const asset = { id, kind: 'video', name: String(name).slice(0, 120), ...info, size: bytes.length, createdAt: Date.now() }
       await addAsset(asset); return asset
     },
+    async videoPoster(id, small = false) {
+      const path = posterPath(id)
+      try { return await (small ? smallImage(id, path) : readFile(path)) }
+      catch (error) { if (error.code !== 'ENOENT') throw error; return null }
+    },
+    async saveVideoPoster(id, bytes) {
+      const path = posterPath(id)
+      if (posterJobs.has(id)) return posterJobs.get(id)
+      const job = (async () => {
+        if (await store.videoPoster(id)) return
+        const image = sharp(bytes, { limitInputPixels: 640 * 640 })
+        const meta = await image.metadata().catch(() => invalid('封面格式无效'))
+        if (meta.format !== 'webp' || meta.width > 640 || meta.height > 640 || meta.pages > 1) invalid('封面需为不超过 640 像素的静态 WebP 图片')
+        await image.raw().toBuffer().catch(() => invalid('封面解码失败'))
+        await writeThumbnail(path, bytes)
+      })()
+      posterJobs.set(id, job)
+      try { await job } finally { posterJobs.delete(id) }
+    },
     mediaFile(id) {
       const asset = state.assets[id]
       if (!asset || !/^[a-f0-9-]{36}$/.test(id)) throw Object.assign(Error('素材不存在'), { status: 404 })
@@ -247,7 +276,8 @@ export async function createStore(directory, writeSnapshot, types = createNodeRe
       const warnings = []
       for (const asset of removed) {
         await smallImageJobs.get(asset.id)?.catch(() => {})
-        const files = asset.kind === 'video' ? ['mp4', 'webm'].map(ext => join(directory, 'videos', asset.id + '.' + ext)) : ['png', 'webp', 'small.webp'].map(ext => join(directory, 'images', asset.id + '.' + ext))
+        await posterJobs.get(asset.id)?.catch(() => {})
+        const files = asset.kind === 'video' ? ['mp4', 'webm', 'last.webp', 'last.small.webp'].map(ext => join(directory, 'videos', asset.id + '.' + ext)) : ['png', 'webp', 'small.webp'].map(ext => join(directory, 'images', asset.id + '.' + ext))
         for (const path of files) try { await rm(path, { force: true }) } catch { warnings.push('部分文件清理失败：' + asset.name) }
       }
       return { removed: removed.map(asset => asset.id), warnings }

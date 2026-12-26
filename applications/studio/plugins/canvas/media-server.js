@@ -43,6 +43,19 @@ export async function installMediaRoutes(ctx, store) {
       item.offset += written; return { offset: item.offset }
     } finally { item.busy = false }
   })
+  const poster = /^\/api\/studio\/videos\/([a-f0-9-]{36})\/poster\.webp$/
+  route('GET', /^\/api\/studio\/videos\/([a-f0-9-]{36})\/poster(\.small)?\.webp$/, async ({ res, match }) => {
+    const bytes = await store.videoPoster(match[1], Boolean(match[2]))
+    if (!bytes) { res.writeHead(204, { 'Cache-Control': 'no-store' }); res.end(); return }
+    res.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' })
+    res.end(bytes)
+  })
+  route('POST', poster, async ({ req, match }) => {
+    const { base64 } = await ctx.http.body(req)
+    if (typeof base64 !== 'string' || !base64.length || base64.length > 768 * 1024 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) invalid('封面数据无效')
+    await store.saveVideoPoster(match[1], Buffer.from(base64, 'base64'))
+    return { ok: true }
+  })
   const serve = async ({ req, res, match }) => {
     const asset = store.asset(match[1])
     if (asset?.kind !== 'video') throw Object.assign(Error('视频不存在'), { status: 404 })

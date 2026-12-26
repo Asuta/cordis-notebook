@@ -2,6 +2,7 @@ import { createRegistry } from './registry.js'
 import { mediaKind, mediaUrl, uploadMedia } from './media-client.js'
 import { createEditQueue } from './edit-queue.js'
 import { readChanges } from './client-sync.js'
+import { createVideoPosters } from './video-posters.js'
 
 export async function createSession(ctx, sdk) {
   const api = (path, body) => sdk.request('/api/studio' + path, body === undefined ? 'GET' : 'POST', body)
@@ -163,8 +164,11 @@ export async function createSession(ctx, sdk) {
     request.hold(() => { preparing = false; held = false; view.hold?.(false); render() })
     await flush(); await refresh({ fresh: true }); await saveViewport(); held = true; editing = false
   })
-  ctx.effect(() => () => { stopped = true; edits.stop(); clearTimeout(draftTimer); clearInterval(timer) })
+  const posters = createVideoPosters(document, sdk)
+  ctx.effect(() => () => { stopped = true; posters.dispose(); edits.stop(); clearTimeout(draftTimer); clearInterval(timer) })
   return {
+    requestVideoPoster: (asset, listener) => posters.request(mediaUrl(asset), listener),
+    watchVideoPoster: (element, asset, size) => posters.watch(element, mediaUrl(asset), size),
     get state() { return state }, get boardId() { return boardId }, get stopped() { return stopped }, get held() { return held },
     job(id) { indexJobs(); return byId.get(id) },
     jobsFor(nodeId) { indexJobs(); return bySource.get(boardId + ':' + nodeId) || [] },

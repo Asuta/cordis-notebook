@@ -44,6 +44,7 @@
 .asset-tile.selected{border:2px solid var(--accent);background:var(--asset-soft-hover);box-shadow:0 0 0 1px var(--accent)}
 .asset-picture{position:relative;background:var(--asset-soft);overflow:hidden;display:flex;align-items:center;justify-content:center}
 .asset-picture img,.asset-picture video{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none}
+.asset-picture .asset-hover-video{position:absolute;inset:0;background:var(--asset-soft)}
 .asset-tile>strong{display:block;font-size:11px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:6px 7px 2px}
 .asset-tile>small{display:block;font-size:9px;color:var(--muted);margin:0 7px}
 .asset-folder-icon{font-size:70px;color:var(--accent)}

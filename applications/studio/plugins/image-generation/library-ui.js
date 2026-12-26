@@ -3,6 +3,36 @@ export function createLibraryUI(ctx, view, s, sdk) {
   let data = { prompts: [], models: [], cards: [], results: [], suffixes: [], history: [] }, target, tab = 'favorites', cardFilter = 'all', stopped = false
   let indexedJobs, indexedResults
   let generatedAssets = new Set(), resultFavorites = new Map()
+  let assetFavoriteIds = new Set(), assetFavoriteQueue = Promise.resolve()
+  const assetLibraryChannel = typeof window.BroadcastChannel === 'function' ? new window.BroadcastChannel('cordis-studio-asset-library') : null
+  function queueAssetFavorite(task) {
+    const next = assetFavoriteQueue.then(task, task)
+    assetFavoriteQueue = next.catch(() => {})
+    return next
+  }
+  function loadAssetFavorites() {
+    return queueAssetFavorite(async () => {
+      const result = await api('/asset-favorites')
+      if (stopped) return
+      assetFavoriteIds = new Set(Array.isArray(result?.assetIds) ? result.assetIds : [])
+      refreshResults()
+    })
+  }
+  function toggleAssetFavorite(assetId) {
+    return queueAssetFavorite(async () => {
+      const favorite = !assetFavoriteIds.has(assetId)
+      const result = await api('/asset-favorites', { assetId, favorite })
+      if (stopped) return
+      assetFavoriteIds = new Set(Array.isArray(result?.assetIds) ? result.assetIds : [])
+      assetLibraryChannel?.postMessage('changed')
+      view.setAssetFavorites([...assetFavoriteIds])
+      refreshResults()
+    })
+  }
+  const syncAssetFavorites = () => { if (!stopped && !document.hidden) void loadAssetFavorites().catch(() => {}) }
+  assetLibraryChannel?.addEventListener('message', syncAssetFavorites)
+  window.addEventListener('focus', syncAssetFavorites)
+  document.addEventListener('visibilitychange', syncAssetFavorites)
   function resultIndex() {
     if (indexedJobs !== s.state.jobs) {
       indexedJobs = s.state.jobs
@@ -159,7 +189,10 @@ export function createLibraryUI(ctx, view, s, sdk) {
   }
   favoriteInfo.onpointerenter = () => clearTimeout(favoriteHideTimer)
   favoriteInfo.onpointerleave = () => scheduleFavoriteHide()
+  const posterReleases = []
+  function releasePosters() { for (const release of posterReleases.splice(0)) release() }
   function drawCards() {
+    releasePosters()
     hideFavoriteInfo(true)
     for (const item of cardFilters.children) item.setAttribute('aria-selected', String(item.dataset.filter === cardFilter))
     const entries = [
@@ -175,8 +208,9 @@ export function createLibraryUI(ctx, view, s, sdk) {
         const preview = el('div', { class: 'studio-result-favorite-preview is-' + (asset?.kind === 'video' ? 'video' : 'image') })
         if (asset) {
           if (asset.width && asset.height) preview.style.aspectRatio = asset.width + ' / ' + asset.height
-          const media = el(asset.kind === 'video' ? 'video' : 'img', asset.kind === 'video' ? { src: s.mediaUrl(asset) + '#t=0.1', controls: true, playsInline: true, preload: 'metadata' } : { src: s.mediaUrl(asset), alt: item.title, loading: 'lazy' })
+          const media = el(asset.kind === 'video' ? 'video' : 'img', asset.kind === 'video' ? { preload: 'none', src: s.mediaUrl(asset), controls: true, playsInline: true } : { src: s.mediaUrl(asset), alt: item.title, loading: 'lazy' })
           if (asset.kind === 'video') {
+            posterReleases.push(s.watchVideoPoster(media, asset))
             media.onpointerdown = event => event.stopPropagation()
             media.ondragstart = event => event.preventDefault()
           }
@@ -203,7 +237,7 @@ export function createLibraryUI(ctx, view, s, sdk) {
     const choice = button(label, () => { cardFilter = id; drawCards() })
     choice.dataset.filter = id; choice.setAttribute('role', 'tab'); cardFilters.append(choice)
   }
-  panel.append(header('生成收藏库', () => { panel.hidden = true; hideFavoriteInfo(true) }), el('small', {}, '点击添加，或把收藏拖到画布'), cardFilters, cards)
+  panel.append(header('生成收藏库', () => { panel.hidden = true; releasePosters(); hideFavoriteInfo(true) }), el('small', {}, '点击添加，或把收藏拖到画布'), cardFilters, cards)
   const openSuffixManager = async () => {
     await view.flush(); await load(); if (stopped) return
     drawSuffixes()
@@ -267,14 +301,22 @@ export function createLibraryUI(ctx, view, s, sdk) {
   function decorateResult(node, card) {
     const favorite = resultIndex().get(node.assetId)
     if (!['image', 'video'].includes(node.type) || !node.assetId || (!generatedAssets.has(node.assetId) && !favorite)) {
-      card.querySelectorAll('.studio-favorite-result,.studio-result-parameter').forEach(element => element.remove())
+      card.querySelectorAll('.studio-favorite-asset,.studio-favorite-result,.studio-result-parameter').forEach(element => element.remove())
       return
     }
+    const assetFavorite = card.querySelector('.studio-favorite-asset') || button('', safe(() => toggleAssetFavorite(assetFavorite.dataset.assetId)), 'studio-favorite-asset')
+    const savedToLibrary = assetFavoriteIds.has(node.assetId)
+    assetFavorite.dataset.assetId = node.assetId
+    assetFavorite.textContent = savedToLibrary ? '已收藏' : '收藏'
+    assetFavorite.classList.toggle('is-active', savedToLibrary)
+    assetFavorite.setAttribute('aria-pressed', String(savedToLibrary))
+    assetFavorite.setAttribute('aria-label', savedToLibrary ? '取消素材库收藏' : '收藏素材到素材库')
+    assetFavorite.title = savedToLibrary ? '已收藏到素材库，点击取消收藏' : '收藏素材到素材库'
     const star = card.querySelector('.studio-favorite-result') || button('', safe(async () => { await toggleResult(node); view.render() }), 'studio-favorite-result')
     star.textContent = favorite ? '★' : '☆'
     star.setAttribute('aria-label', favorite ? '取消收藏生成结果' : '收藏生成结果和参数')
     star.title = favorite ? '取消收藏结果' : '收藏结果与生成参数'
-    card.querySelector('.studio-card-head')?.append(star)
+    card.querySelector('.studio-card-head')?.append(assetFavorite, star)
     if (card.querySelector('.studio-result-parameter')) return
     const source = { assetId: node.assetId }
     const drag = el('button', { type: 'button', class: 'studio-result-parameter', draggable: true, title: '点击或拖到画布，还原这次生成的模型、提示词和参考素材' }, '✦ 参数卡')
@@ -296,7 +338,7 @@ export function createLibraryUI(ctx, view, s, sdk) {
   view.extend(ctx, 'generation-result-favorites', {
     refresh: refreshResults,
     card: decorateResult,
-    dispose() { view.cards.querySelectorAll('.studio-favorite-result,.studio-result-parameter').forEach(element => element.remove()) },
+    dispose() { view.cards.querySelectorAll('.studio-favorite-asset,.studio-favorite-result,.studio-result-parameter').forEach(element => element.remove()) },
   })
   const openCards = async () => { await load(); if (!stopped) { drawCards(); hideFavoriteInfo(true); panel.hidden = false } }
   const libraryButton = button('★ 生成卡片收藏', openCards, 'studio-library-entry'); view.sideMain.append(libraryButton)
@@ -311,8 +353,16 @@ export function createLibraryUI(ctx, view, s, sdk) {
     else await addFavorite(id, position)
   }))
   view.root.append(history, editor, panel, suffixDialog, favoriteInfo)
-  ctx.effect(() => () => { stopped = true; clearTimeout(favoriteHideTimer); history.remove(); editor.remove(); panel.remove(); suffixDialog.remove(); favoriteInfo.remove(); libraryButton.remove() })
+  ctx.effect(() => () => {
+    stopped = true
+    assetLibraryChannel?.removeEventListener('message', syncAssetFavorites)
+    window.removeEventListener('focus', syncAssetFavorites)
+    document.removeEventListener('visibilitychange', syncAssetFavorites)
+    assetLibraryChannel?.close()
+    releasePosters(); clearTimeout(favoriteHideTimer); history.remove(); editor.remove(); panel.remove(); suffixDialog.remove(); favoriteInfo.remove(); libraryButton.remove()
+  })
   void load().then(() => { if (!stopped) view.render() }).catch(error => { if (!stopped) sdk.toast(error.message) })
+  void loadAssetFavorites().catch(() => {})
   return {
     load,
     renderKey: () => data.suffixes,

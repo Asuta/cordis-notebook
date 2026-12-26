@@ -1137,6 +1137,12 @@ test('视口裁剪读取未挂载和已更新媒体卡片的自定义尺寸', as
 
 test('低倍率总览简化卡片并保留切换与放大后的完整交互', async t => {
   const { window, ctx, tools, state } = await setup(t)
+  const posterRequests = []
+  ctx.canvasSession.watchVideoPoster = (image, asset) => {
+    posterRequests.push(asset.id)
+    image[image.tagName === 'VIDEO' ? 'poster' : 'src'] = 'data:image/webp;base64,dGVzdA=='
+    return () => {}
+  }
   ctx.canvasSession.rememberAsset({ id: 'light-image', kind: 'image', name: '总览图.png', width: 640, height: 480 })
   ctx.canvasSession.rememberAsset({ id: 'light-video', kind: 'video', name: '总览视频.mp4', extension: 'mp4', width: 640, height: 480, duration: 8 })
   Object.assign(state.assets, ctx.canvasSession.state.assets)
@@ -1152,6 +1158,8 @@ test('低倍率总览简化卡片并保留切换与放大后的完整交互', as
   assert.equal(toggle.getAttribute('aria-pressed'), 'true')
   assert.equal(window.document.querySelector('[data-node="light-image-node"] img').getAttribute('src'), '/api/studio/images/light-image.small.webp')
   assert.equal(window.document.querySelector('[data-node="light-video-node"] video'), null, '总览时不应创建播放器')
+  assert.equal(window.document.querySelector('[data-node="light-video-node"] .studio-overview-video-cover').getAttribute('src'), 'data:image/webp;base64,dGVzdA==', '低倍率总览保留静态尾帧封面')
+  assert.ok(posterRequests.length >= 1 && posterRequests.every(id => id === 'light-video'), '低倍率视频封面订阅共享封面缓存')
   assert.equal(window.document.querySelector('[data-node="light-generator-node"] .studio-generator-body'), null, '总览时不应创建生成表单')
   const generatorHead = window.document.querySelector('[data-node="light-generator-node"] .studio-card-head')
   generatorHead.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 51, clientX: 50, clientY: 50 }))
@@ -1208,7 +1216,7 @@ test('拖动取消与无移动点击不写布局，文字组词中的 Esc 不退
   assert.equal(window.document.activeElement, stage)
 })
 
-test('空白左键框选、卡片中键拖动与空白中键平移正确分流', async t => {
+test('空白左键框选与中键在卡片/空白处平移画布正确分流', async t => {
   const { window, tools, state, ctx } = await setup(t)
   await tools.get('studio_edit')({ revision: 0, operations: [
     { type: 'add', node: { id: 'left', type: 'text', text: '左', x: 0, y: 0 } },
@@ -1230,15 +1238,15 @@ test('空白左键框选、卡片中键拖动与空白中键平移正确分流',
   pointer('pointerdown', window.document.querySelector('[data-node="left"] textarea'), 20, 20, 1)
   pointer('pointermove', stage, 60, 50, 1)
   pointer('pointerup', stage, 60, 50, 1)
-  await waitUntil(() => first().x === 40 && second().x === 440)
-  assert.equal(first().y, 30); assert.equal(second().y, 30)
-  assert.match(context.textContent, /已选 2 张卡片/, '中键从输入框拖动时保留整组选择')
+  await waitUntil(() => ctx.canvasSession.viewport.x === 40 && ctx.canvasSession.viewport.y === 30)
+  assert.equal(first().x, 0); assert.equal(first().y, 0); assert.equal(second().x, 400); assert.equal(second().y, 0, '卡片上中键拖动不移动卡片')
+  assert.match(context.textContent, /已选 2 张卡片/, '中键从输入框拖动平移时保留整组选择')
 
   const videoBeforePan = window.document.querySelector('.asset-sidebar .asset-tile[data-kind=video] img')
   pointer('pointerdown', stage, 100, 100, 1)
   pointer('pointermove', stage, 150, 130, 1)
   pointer('pointerup', stage, 150, 130, 1)
-  assert.deepEqual(ctx.canvasSession.viewport, { x: 50, y: 30, zoom: 1 }, '空白中键拖动只平移画布')
+  assert.deepEqual(ctx.canvasSession.viewport, { x: 90, y: 60, zoom: 1 }, '空白中键拖动继续平移画布')
   assert.ok(window.document.querySelector('.asset-sidebar .asset-tile[data-kind=video] img') === videoBeforePan, '平移后不重建素材库视频封面')
 
   stage.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true, cancelable: true }))
@@ -1246,7 +1254,7 @@ test('空白左键框选、卡片中键拖动与空白中键平移正确分流',
   pointer('pointermove', stage, 120, 90)
   pointer('pointerup', stage, 120, 90)
   stage.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }))
-  assert.deepEqual(ctx.canvasSession.viewport, { x: 70, y: 20, zoom: 1 }, 'Space + 左键继续平移画布')
+  assert.deepEqual(ctx.canvasSession.viewport, { x: 110, y: 50, zoom: 1 }, 'Space + 左键继续平移画布')
 })
 
 test('滚轮和 Ctrl+滚轮围绕指针缩放，整理画布可单步撤销', async t => {
@@ -1377,6 +1385,40 @@ async function librarySetup(t, count = 8) {
   return env
 }
 const libButton = (root, text) => [...root.querySelectorAll('button')].find(button => button.textContent === text)
+test('画布只看收藏按素材筛选，保留重复卡片并排除隐藏卡片的全选和框选', async t => {
+  const { window, ctx, tools, state } = await librarySetup(t, 3)
+  const doc = window.document, stage = ctx.canvasUI.stage
+  await tools.get('studio_edit')({ revision: 0, operations: [
+    { type: 'add', node: { id: 'a', type: 'image', assetId: 'library-2', x: 0, y: 0 } },
+    { type: 'add', node: { id: 'b', type: 'image', assetId: 'library-2', x: 300, y: 0 } },
+    { type: 'add', node: { id: 'c', type: 'video', assetId: 'library-1', x: 600, y: 0 } },
+    { type: 'add', node: { id: 'd', type: 'image', assetId: 'library-0', x: 900, y: 0 } },
+    { type: 'add', node: { id: 'e', type: 'text', text: '保留', x: 1200, y: 0 } },
+  ] })
+  const before = structuredClone(state.boards[0]), view = ctx.canvasUI
+  const ids = (selector = '.studio-card') => [...view.cards.querySelectorAll(selector)].map(card => card.dataset.node)
+  const toggle = doc.querySelector('.studio-viewport-controls .studio-favorites-only')
+  const star = kind => doc.querySelector('.asset-window .asset-tile[data-kind=' + kind + '] .asset-star').onclick({ stopPropagation() {} })
+  await star('image'); await star('video')
+  view.select(['d', 'e'])
+  await toggle.onclick()
+  assert.deepEqual(ids(), ['a', 'b', 'c'])
+  assert.ok(doc.querySelector('.studio-context-tools').hidden)
+  stage.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true }))
+  assert.deepEqual(ids('.selected'), ['a', 'b', 'c'])
+  await star('image')
+  assert.deepEqual(ids(), ['c'])
+  view.select([])
+  for (const [type, x, y] of [['pointerdown', 0, 0], ['pointermove', 1800, 800], ['pointerup', 1800, 800]]) {
+    stage.dispatchEvent(new window.PointerEvent(type, { pointerId: 2, bubbles: true, button: 0, clientX: x, clientY: y }))
+  }
+  await toggle.onclick()
+  assert.deepEqual(ids('.selected'), ['c'])
+  assert.deepEqual(ids(), ['a', 'b', 'c', 'd', 'e'])
+  assert.deepEqual(state.boards[0], before)
+  assert.deepEqual(view.board().nodes.map(node => node.id), ids())
+})
+
 async function libraryDialog(window, run, value) {
   const pending = run()
   await waitUntil(() => window.document.querySelector('.asset-library-dialog'))
@@ -1497,6 +1539,87 @@ test('素材库搜索筛选排序、双击预览和外部收藏更新', async t 
   await assetLibrary.mutate({ revision: assetLibrary.read().revision, type: 'collect', collectionId: 'favorites', ids: ['library-0'] })
   window.dispatchEvent(new window.Event('focus'))
   await waitUntil(() => root.querySelector('.asset-star').textContent === '★')
+  assert.deepEqual(toasts, [])
+})
+
+test('素材库视频缩略图悬停静音循环播放，移开、滚动和隐藏后停止释放', async t => {
+  const { window } = await librarySetup(t), doc = window.document
+  const tile = doc.querySelector('.asset-window .asset-tile[data-kind=video]'), id = tile.dataset.key.slice(2)
+  assert.equal(tile.querySelector('video'), null, '未悬停时不创建视频播放器')
+  tile.dispatchEvent(new window.PointerEvent('pointerenter'))
+  const player = tile.querySelector('video')
+  assert.ok(player)
+  assert.equal(player.className, 'asset-hover-video')
+  assert.equal(player.getAttribute('src'), '/api/studio/videos/' + id)
+  assert.equal(player.muted, true)
+  assert.equal(player.loop, true)
+  assert.equal(player.playsInline, true)
+  assert.equal(player.controls, false)
+  assert.equal(player.paused, false)
+  assert.equal(player.hidden, false, '开始播放后显示视频画面')
+  tile.dispatchEvent(new window.PointerEvent('pointerleave'))
+  assert.equal(player.paused, true)
+  assert.equal(player.hidden, true)
+  assert.equal(player.hasAttribute('src'), false)
+  tile.dispatchEvent(new window.PointerEvent('pointerenter'))
+  assert.equal(tile.querySelector('video'), player, '再次悬停复用播放器节点')
+  assert.equal(player.paused, false)
+  assert.equal(player.getAttribute('src'), '/api/studio/videos/' + id)
+  const grid = doc.querySelector('.asset-window .asset-grid')
+  grid.onscroll()
+  assert.equal(player.paused, true, '滚动时停止悬停播放')
+  assert.equal(player.hasAttribute('src'), false)
+  // A stale play() rejection after leave and re-enter must not stop the new preview.
+  const prototype = window.HTMLMediaElement.prototype, originalPlay = prototype.play, pending = []
+  prototype.play = function () { return new Promise((resolve, reject) => pending.push({ resolve, reject })) }
+  try {
+    tile.dispatchEvent(new window.PointerEvent('pointerenter'))
+    tile.dispatchEvent(new window.PointerEvent('pointerleave'))
+    tile.dispatchEvent(new window.PointerEvent('pointerenter'))
+    assert.equal(pending.length, 2)
+    pending[0].reject(new Error('The play() request was interrupted'))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(player.hasAttribute('src'), true, '旧播放请求失败不得中止新的悬停预览')
+    pending[1].resolve()
+    tile.dispatchEvent(new window.PointerEvent('pointerleave'))
+  } finally { prototype.play = originalPlay }
+  tile.dispatchEvent(new window.PointerEvent('pointerenter'))
+  assert.equal(player.paused, false)
+  let hidden = true
+  Object.defineProperty(doc, 'hidden', { configurable: true, get: () => hidden })
+  doc.dispatchEvent(new window.Event('visibilitychange'))
+  assert.equal(player.paused, true, '页面隐藏时停止悬停播放')
+  assert.equal(player.hasAttribute('src'), false)
+  hidden = false; doc.dispatchEvent(new window.Event('visibilitychange'))
+})
+
+test('双击素材库视频自动循环播放，打开预览与关闭时正确停止', async t => {
+  const { window, toasts } = await librarySetup(t), doc = window.document
+  const tile = doc.querySelector('.asset-window .asset-tile[data-kind=video]'), id = tile.dataset.key.slice(2)
+  tile.dispatchEvent(new window.PointerEvent('pointerenter'))
+  const preview = tile.querySelector('video')
+  assert.equal(preview.paused, false)
+  tile.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }))
+  const viewer = doc.querySelector('.studio-viewer'), video = viewer.querySelector('.studio-viewer-stage video')
+  assert.equal(viewer.open, true)
+  assert.equal(video.hidden, false)
+  assert.equal(video.loop, true)
+  assert.equal(video.controls, true)
+  assert.equal(video.preload, 'metadata')
+  assert.equal(video.getAttribute('src'), '/api/studio/videos/' + id)
+  assert.equal(video.paused, false, '打开放大预览即自动播放')
+  assert.equal(preview.paused, true, '打开预览后停止卡片悬停播放')
+  assert.equal(preview.hasAttribute('src'), false)
+  viewer.close()
+  assert.equal(video.paused, true, '关闭预览后停止播放')
+  const second = [...doc.querySelectorAll('.asset-window .asset-tile[data-kind=video]')][1]
+  second.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }))
+  assert.equal(viewer.open, true)
+  assert.equal(video.getAttribute('src'), '/api/studio/videos/' + second.dataset.key.slice(2))
+  assert.equal(video.loop, true)
+  assert.equal(video.paused, false)
+  viewer.close()
+  assert.equal(video.paused, true)
   assert.deepEqual(toasts, [])
 })
 
@@ -1836,7 +1959,7 @@ test('未收藏的图片和视频结果显示参数卡入口，点击或拖出�
 
 test('重拖生成素材显示参数和共享收藏，普通导入素材没有生成入口', async t => {
   const library = { prompts: [], models: [], cards: [], results: [], suffixes: [], history: [] }
-  const { window, state, tools, ctx } = await setup(t, { libraryService: ({ method, body }) => {
+  const { window, state, tools, ctx, assetFavorites } = await setup(t, { libraryService: ({ method, body }) => {
     if (method === 'POST') {
       if (body.action === 'delete') library.results = library.results.filter(item => item.id !== body.id)
       else {
@@ -1858,6 +1981,15 @@ test('重拖生成素材显示参数和共享收藏，普通导入素材没有�
   const card = id => window.document.querySelector('[data-node="' + id + '"]')
   assert.equal(window.document.querySelectorAll('.studio-result-parameter').length, 2)
   assert.equal(card('plain').querySelector('.studio-favorite-result'), null)
+  assert.equal(card('plain').querySelector('.studio-favorite-asset'), null)
+  assert.equal(card('one').querySelector('.studio-favorite-asset').textContent, '收藏')
+  await card('one').querySelector('.studio-favorite-asset').onclick()
+  assert.equal(assetFavorites.has('generated'), true)
+  assert.equal(card('one').querySelector('.studio-favorite-asset').textContent, '已收藏')
+  assert.equal(card('two').querySelector('.studio-favorite-asset').textContent, '已收藏')
+  await card('two').querySelector('.studio-favorite-asset').onclick()
+  assert.equal(assetFavorites.has('generated'), false)
+  assert.equal(card('one').querySelector('.studio-favorite-asset').textContent, '收藏')
   await card('one').querySelector('.studio-favorite-result').onclick()
   assert.equal(card('one').querySelector('.studio-favorite-result').textContent, '★')
   assert.equal(card('two').querySelector('.studio-favorite-result').textContent, '★')
@@ -1950,7 +2082,7 @@ test('生成视频首次播放后写入播放状态，导入视频不显示未�
   assert.equal(card.querySelector('.studio-video-unplayed'), null)
 })
 
-test('视频两点循环可在 A-B 之间循环，仅设置 A 时循环到结尾', async t => {
+test('视频设置任一点自动开启循环，支持 A 到结尾、开头到 B 和 A-B', async t => {
   const { window, state, tools, ctx } = await setup(t)
   state.assets.clip = ctx.canvasSession.rememberAsset({ id: 'clip', kind: 'video', name: '循环.mp4', extension: 'mp4', width: 640, height: 360, duration: 8 })
   await tools.get('studio_edit')({ revision: 0, operations: [{ type: 'add', node: { id: 'clip', type: 'video', assetId: 'clip' } }] })
@@ -1961,22 +2093,24 @@ test('视频两点循环可在 A-B 之间循环，仅设置 A 时循环到结尾
   player.currentTime = 2
   const pointsButton = card.querySelector('.studio-video-loop-points'), panel = card.querySelector('.studio-video-loop-panel')
   assert.equal(panel.hidden, true)
-  assert.equal(card.querySelector('.studio-video-point-b').disabled, true, '设置 A 点前 B 点不可用')
+  assert.equal(card.querySelector('.studio-video-point-b').disabled, false)
   pointsButton.onclick()
   assert.equal(panel.hidden, false)
   await card.querySelector('.studio-video-point-a').onclick()
   await waitUntil(() => state.boards[0].nodes[0].loopA === 2)
-  assert.equal(card.querySelector('.studio-video-point-b').disabled, false)
+  assert.equal(state.boards[0].nodes[0].loop, true)
+  assert.equal(card.querySelector('.studio-video-loop').getAttribute('aria-pressed'), 'true')
   assert.equal(card.querySelector('.studio-video-loop-marker.is-a').hidden, false)
   assert.equal(card.querySelector('.studio-video-loop-marker.is-a').style.left, '25%')
   assert.match(card.querySelector('.studio-video-loop-status').textContent, /A 0:02.*循环到结尾/)
+  await card.querySelector('.studio-video-loop').onclick()
+  await waitUntil(() => state.boards[0].nodes[0].loop === false)
   player.currentTime = 5
   await card.querySelector('.studio-video-point-b').onclick()
   await waitUntil(() => state.boards[0].nodes[0].loopB === 5)
   assert.equal(card.querySelector('.studio-video-loop-marker.is-b').style.left, '62.5%')
   assert.match(card.querySelector('.studio-video-loop-status').textContent, /A 0:02.*B 0:05/)
-  await card.querySelector('.studio-video-loop').onclick()
-  await waitUntil(() => state.boards[0].nodes[0].loop === true)
+  assert.equal(state.boards[0].nodes[0].loop, true, '手动关闭后重新设点也会自动开启')
   assert.equal(player.loop, false, '设置 A 点后由两点循环接管，不能使用整段原生循环')
   Object.defineProperty(player, 'paused', { configurable: true, value: false })
   player.currentTime = 5.1
@@ -1995,6 +2129,21 @@ test('视频两点循环可在 A-B 之间循环，仅设置 A 时循环到结尾
   player.currentTime = 8
   player.ontimeupdate()
   assert.equal(player.currentTime, 2, '只设置 A 点时默认循环到视频结尾')
+  await card.querySelector('.studio-video-point-clear').onclick()
+  await card.querySelector('.studio-video-loop').onclick()
+  await waitUntil(() => state.boards[0].nodes[0].loop === false)
+  player.currentTime = 4
+  await card.querySelector('.studio-video-point-b').onclick()
+  await waitUntil(() => state.boards[0].nodes[0].loopB === 4)
+  assert.equal(state.boards[0].nodes[0].loop, true)
+  assert.equal(player.loop, false)
+  assert.equal(card.querySelector('.studio-video-loop-marker.is-a').hidden, true)
+  assert.equal(card.querySelector('.studio-video-loop-marker.is-b').hidden, false)
+  assert.match(card.querySelector('.studio-video-loop-status').textContent, /开头.*B 0:04/)
+  assert.equal(card.querySelector('.studio-video-point-clear').disabled, false)
+  player.currentTime = 4.1
+  player.ontimeupdate()
+  assert.equal(player.currentTime, 0, '只设置 B 点时循环回到视频开头')
 })
 
 test('从输出圆点拖到目标卡片任意位置即可完成连线', async t => {

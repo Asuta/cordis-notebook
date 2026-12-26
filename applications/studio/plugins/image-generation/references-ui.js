@@ -2,10 +2,37 @@ import { referenceInputs, modelKey } from './references.js'
 import { createQuickEdit } from './quick-edit.js'
 
 const ASSET_DRAG_TYPE = 'application/x-cordis-studio-asset'
+const REFERENCE_IMAGE_DRAG_TYPE = 'application/x-cordis-studio-reference-image'
+const posterReleases = new WeakMap()
+export function releaseReferencePosters(container) {
+  for (const image of container.querySelectorAll('.studio-reference-video')) {
+    posterReleases.get(image)?.(); posterReleases.delete(image)
+  }
+}
 
 export function createReferenceUI(ctx, view, s, sdk) {
   const { el, button, edit, prepareEdit: flush } = view
   const { uploadMedia, mediaKind, mediaUrl } = s
+  // Keep drag-out distinct from library drops, which replace a reference or disconnect its edge.
+  sdk.listen(view.stage, 'dragover', event => {
+    if (!event.dataTransfer.types.includes(REFERENCE_IMAGE_DRAG_TYPE)) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = event.target.closest('.studio-generator') ? 'none' : 'copy'
+  })
+  sdk.listen(view.stage, 'drop', view.safe(async event => {
+    const assetId = event.dataTransfer.getData(REFERENCE_IMAGE_DRAG_TYPE)
+    if (!assetId || event.target.closest('.studio-generator')) return
+    event.preventDefault()
+    const asset = s.state.assets[assetId]
+    if (!asset || mediaKind(asset) !== 'image') throw Error('参考图片已不可用')
+    await view.add('image', { assetId, title: asset.name, ...view.coordinates(event) })
+  }))
+  function preview(asset, alt) {
+    if (mediaKind(asset) !== 'video') return el('img', { src: mediaUrl(asset), alt, loading: 'lazy' })
+    const image = el('img', { class: 'studio-reference-video', alt })
+    posterReleases.set(image, s.watchVideoPoster(image, asset))
+    return image
+  }
   const picker = el('dialog', { class: 'studio-asset-picker' }), content = el('div', { class: 'studio-picker-grid studio-scroll' })
   const fileInput = el('input', { type: 'file', multiple: true, hidden: true, accept: 'image/png,image/jpeg,image/webp,video/mp4,video/webm' })
   const pickerTitle = el('h2', {}, '选择参考素材')
@@ -78,6 +105,7 @@ export function createReferenceUI(ctx, view, s, sdk) {
     return at.edgeId ? replaceEdge(assetId, at) : assign(at.slotId, assetId, at)
   }
   function drawPicker() {
+    releaseReferencePosters(content)
     const allowed = new Set(target?.allowedKinds || (target?.mode === 'replace' ? ['image'] : ['image', 'video']))
     const assets = Object.values(s.state.assets).reverse().filter(asset => allowed.has(mediaKind(asset))), uploadTile = button('', () => fileInput.click(), 'studio-picker-item is-upload')
     const onlyImages = allowed.size === 1 && allowed.has('image')
@@ -85,7 +113,7 @@ export function createReferenceUI(ctx, view, s, sdk) {
     uploadTile.setAttribute('aria-label', onlyImages ? '上传本地图片' : '上传本地素材')
     content.replaceChildren(uploadTile, ...assets.map(asset => {
       const item = button('', async () => { await (target.mode === 'replace' ? replaceReference(asset.id) : assign(target.slotId, asset.id)); picker.close() }, 'studio-picker-item')
-      item.append(el(mediaKind(asset) === 'video' ? 'video' : 'img', { src: mediaUrl(asset), ...(mediaKind(asset) === 'video' ? { preload: 'metadata', muted: true } : { alt: asset.name, loading: 'lazy' }) }), el('span', {}, asset.name))
+      item.append(preview(asset, asset.name), el('span', {}, asset.name))
       item.setAttribute('aria-label', `使用素材 ${asset.name}`)
       return item
     }))
@@ -115,7 +143,8 @@ export function createReferenceUI(ctx, view, s, sdk) {
     const rect = picker.getBoundingClientRect(), outside = !rect.width || !rect.height || event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom
     if (outside) picker.close()
   }
-  ctx.effect(() => () => picker.remove())
+  picker.onclose = () => { if (!picker.open) releaseReferencePosters(content) }
+  ctx.effect(() => () => { releaseReferencePosters(content); picker.remove() })
   fileInput.onchange = view.safe(async () => {
     // The picker can be reopened for another row while an upload is pending.
     // Freeze the complete replacement target before the first await.
@@ -236,7 +265,15 @@ export function createReferenceUI(ctx, view, s, sdk) {
       thumbnail.setAttribute('aria-label', asset ? `放大预览参考素材 ${index + 1}` : emptySlot ? `选择参考素材 ${index + 1}` : `参考素材 ${index + 1} 不可用`)
       thumbnail.title = asset ? '单击放大预览' : emptySlot ? '单击选择素材' : '素材不可用'
       thumbnail.disabled = !asset && !emptySlot
-      if (asset) thumbnail.append(el(ref.kind === 'video' ? 'video' : 'img', { src: mediaUrl(asset), ...(ref.kind === 'video' ? { preload: 'metadata', muted: true } : { alt: asset.name || ref.title || '参考图片' }) }))
+      if (asset && mediaKind(asset) === 'image') {
+        thumbnail.title = '单击放大预览，拖到画布创建图片卡片'
+        thumbnail.draggable = true
+        thumbnail.ondragstart = event => {
+          event.dataTransfer.setData(REFERENCE_IMAGE_DRAG_TYPE, asset.id)
+          event.dataTransfer.effectAllowed = 'copy'
+        }
+      }
+      if (asset) thumbnail.append(preview(asset, asset.name || ref.title || '参考素材'))
       row.append(grip, thumbnail)
       const detail = el('div', { class: 'studio-reference-detail' })
       if (asset) {
@@ -302,7 +339,7 @@ export function createReferenceUI(ctx, view, s, sdk) {
         })
         row.focus({ preventScroll: true })
       }
-      row.onpointerdown = event => event.stopPropagation()
+      row.onpointerdown = event => { if (event.button === 0) event.stopPropagation() }
       const acceptsAsset = event => [...(event.dataTransfer?.types || [])].includes(ASSET_DRAG_TYPE)
       row.ondragenter = event => {
         if (!acceptsAsset(event)) return

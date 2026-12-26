@@ -19,23 +19,18 @@ export default function (ctx, sdk) {
     control.setAttribute('aria-pressed', String(lightweightOverview))
     control.title = overviewTitle()
   }
-  const mediaObserver = typeof window.IntersectionObserver === 'function' ? new window.IntersectionObserver(entries => {
-    for (const entry of entries) if (entry.isIntersecting && !document.hidden) loadVideo(entry.target)
-  }, { rootMargin: '240px' }) : null
+  const posterRequests = new WeakMap()
   function loadVideo(player) {
     if (!player?.dataset.src) return
     player.preload = 'metadata'; player.src = player.dataset.src; delete player.dataset.src
-    mediaObserver?.unobserve(player)
   }
-  function watchVideo(player, src, manual = false) {
-    if (!player || !src) return
-    player.dataset.src = src
-    if (manual) return
-    if (mediaObserver) mediaObserver.observe(player)
-    else loadVideo(player)
+  function watchVideo(player, asset) {
+    if (!player || !asset) return
+    player.dataset.src = mediaUrl(asset)
+    if (!player.poster && !document.hidden) posterRequests.set(player, s.watchVideoPoster(player, asset))
   }
   function releaseVideo(player) {
-    mediaObserver?.unobserve(player)
+    posterRequests.get(player)?.(); posterRequests.delete(player)
     player.pause()
     if (player.hasAttribute('src')) { player.removeAttribute('src'); player.load() }
   }
@@ -238,7 +233,7 @@ export default function (ctx, sdk) {
     return { frameWidth, frameHeight, mediaWidth: start.mediaWidth, x: start.x - (dir.includes('w') ? frameWidth - start.frameWidth : 0), y: start.y - (dir.includes('n') ? frameHeight - start.frameHeight : 0) }
   }
   async function startResizeDrag(event, dir) {
-    if (!mediaResize || mediaResizeDrag) return
+    if (event.button !== 0 || !mediaResize || mediaResizeDrag) return
     event.preventDefault(); event.stopPropagation()
     const { nodeId, mode, card, frame, media } = mediaResize, clientX = event.clientX, clientY = event.clientY
     const release = view.beginInteraction(), targetBoard = s.boardId
@@ -432,10 +427,7 @@ export default function (ctx, sdk) {
       if (document.hidden) {
         if (player.hasAttribute('src')) player.dataset.src = player.getAttribute('src')
         releaseVideo(player)
-      } else if (player.dataset.src) {
-        if (mediaObserver) mediaObserver.observe(player)
-        else loadVideo(player)
-      }
+      } else watchVideo(player, s.state.assets[player.dataset.assetId])
     }
   })
   view.menu(ctx, { id: 'text', label: '＋ 文字', order: 10, run: () => add('text') })
@@ -484,12 +476,20 @@ export default function (ctx, sdk) {
     selectionActions: nodes => mediaSelectionActions(nodes, 'video'),
     renderOverview(node, card) {
       const asset = s.state.assets[node.assetId], preview = el('div', { class: 'studio-overview-placeholder studio-overview-video' })
-      preview.append(el('span', {}, '▶'), el('small', {}, asset ? Number(asset.duration || 0).toFixed(1) + 's · 双击预览' : node.jobId ? pendingLabel(node, s) : '视频不可用'))
-      if (asset) preview.ondblclick = event => { event.stopPropagation(); view.openMedia(node.assetId) }
+      if (asset) {
+        const cover = el('img', { class: 'studio-overview-video-cover', alt: (asset.name || '视频') + ' 封面', draggable: false, loading: 'lazy', decoding: 'async' })
+        preview.append(cover, el('small', {}, Number(asset.duration || 0).toFixed(1) + 's · 双击预览'))
+        posterRequests.set(cover, s.watchVideoPoster(cover, asset, 'small'))
+        preview.ondblclick = event => { event.stopPropagation(); view.openMedia(node.assetId) }
+      } else preview.append(el('span', {}, '▶'), el('small', {}, node.jobId ? pendingLabel(node, s) : '视频不可用'))
       card.append(preview)
     },
-    attachCard(node, card) { watchVideo(card.querySelector('video'), s.state.assets[node.assetId] ? mediaUrl(s.state.assets[node.assetId]) : '', view.isOverview()); syncMediaResizeOverlay(node, card); syncOpacityPanel(node, card) },
-    detachCard(node, card) { const player = card.querySelector('video'); if (player) releaseVideo(player) },
+    attachCard(node, card) { watchVideo(card.querySelector('video'), s.state.assets[node.assetId]); syncMediaResizeOverlay(node, card); syncOpacityPanel(node, card) },
+    detachCard(node, card) {
+      const cover = card.querySelector('.studio-overview-video-cover')
+      posterRequests.get(cover)?.(); posterRequests.delete(cover)
+      const player = card.querySelector('video'); if (player) releaseVideo(player)
+    },
     render(node, card) {
       const unplayed = !!node.sourceNodeId && node.played !== true, head = card.querySelector('.studio-card-head');
       card.classList.toggle('is-unplayed', unplayed);
@@ -497,6 +497,11 @@ export default function (ctx, sdk) {
       if (unplayed) head.insertBefore(el('span', { class: 'studio-video-unplayed' }, '未播放'), head.lastElementChild);
       if (renderPending(node, card, view, s)) return
       const asset = s.state.assets[node.assetId], player = el('video', { preload: 'none', playsInline: true, draggable: false, 'aria-label': node.title + ' 视频播放' })
+      // The card surface handles input; native floating controls would cover the frame.
+      player.dataset.assetId = node.assetId
+      player.setAttribute('disablepictureinpicture', '')
+      player.setAttribute('disableremoteplayback', '')
+      player.setAttribute('controlslist', 'noremoteplayback nofullscreen')
       const surface = el('div', { class: 'studio-video-surface studio-media-frame', title: '单击播放或暂停，按住拖动卡片' }), content = el('div', { class: 'studio-media-content' }), overlay = el('span', { class: 'studio-video-overlay', 'aria-hidden': 'true' }, '▶'), controls = el('div', { class: 'studio-video-controls' })
       const play = button('▶', () => togglePlay(), 'studio-video-play')
       const progress = el('input', { type: 'range', min: '0', max: '1000', step: '1', value: '0', 'aria-label': '视频进度' })
@@ -524,37 +529,34 @@ export default function (ctx, sdk) {
           view.syncRenderedNode(node.id, { loop: next })
         } catch (error) { node.loop = previous; applyLoopMode(); syncPlayer(); throw error }
       }, 'studio-video-loop')
-      let seeking = false
+      let seeking = false, pendingSeek = null
+      const durationOf = () => Number.isFinite(player.duration) && player.duration > 0 ? player.duration : Number(asset?.duration) || 0
       let playedPending = false, loopFrame = null
       const format = value => {
         const seconds = Math.max(0, Math.floor(Number(value) || 0)), minutes = Math.floor(seconds / 60)
         return minutes + ':' + String(seconds % 60).padStart(2, '0')
       }
-      const hasLoopA = () => Number.isFinite(node.loopA)
+      const hasLoopPoints = () => Number.isFinite(node.loopA) || Number.isFinite(node.loopB)
       function loopRange() {
-        if (!hasLoopA()) return null
-        const start = Math.max(0, Number(node.loopA)), duration = Number(player.duration) || 0
-        const end = Number.isFinite(node.loopB) && node.loopB > start ? Number(node.loopB) : duration > start ? duration : Infinity
+        if (!hasLoopPoints()) return null
+        const start = node.loopA ?? 0, end = node.loopB ?? (durationOf() || Infinity)
         return end > start ? { start, end } : null
       }
       function stopLoopFrame() { if (loopFrame !== null) { window.cancelAnimationFrame?.(loopFrame); loopFrame = null } }
       function checkLoop() {
         if (!node.loop || seeking || player.paused || player.ended) return
-        const range = loopRange()
-        if (range && (player.currentTime < range.start - .02 || player.currentTime >= range.end - .01)) player.currentTime = range.start
+        normalizeLoopPosition()
       }
       function loopFrameTick() {
-        loopFrame = null; checkLoop()
-        if (node.loop && hasLoopA() && !player.paused && !player.ended && typeof window.requestAnimationFrame === 'function') loopFrame = window.requestAnimationFrame(loopFrameTick)
+        loopFrame = null; checkLoop(); startLoopFrame()
       }
       function startLoopFrame() {
-        stopLoopFrame()
-        if (node.loop && hasLoopA() && !player.paused && !player.ended && typeof window.requestAnimationFrame === 'function') loopFrame = window.requestAnimationFrame(loopFrameTick)
+        if (loopFrame === null && node.loop && hasLoopPoints() && !player.paused && !player.ended && typeof window.requestAnimationFrame === 'function') loopFrame = window.requestAnimationFrame(loopFrameTick)
       }
       function applyLoopMode() {
-        player.loop = node.loop === true && !hasLoopA()
-        if (!node.loop || !hasLoopA()) stopLoopFrame()
-        else if (!player.paused && !player.ended) startLoopFrame()
+        player.loop = node.loop === true && !hasLoopPoints()
+        if (!node.loop || player.loop) stopLoopFrame()
+        else startLoopFrame()
       }
       function normalizeLoopPosition() {
         const range = loopRange()
@@ -578,35 +580,36 @@ export default function (ctx, sdk) {
         if (duration > 0) value = Math.min(value, Math.max(0, duration - .05))
         value = Math.round(value * 1000) / 1000
         const unset = Number.isFinite(node.loopB) && node.loopB <= value ? ['loopB'] : []
-        await saveLoopPoints({ loopA: value }, unset)
+        await saveLoopPoints({ loop: true, loopA: value }, unset)
       }
       async function setPointB() {
-        if (!hasLoopA()) { sdk.toast('请先设置 A 点'); return }
         const duration = Number(player.duration) || 0
         let value = Math.max(0, Number(player.currentTime) || 0)
         if (duration > 0) value = Math.min(value, duration)
         value = Math.round(value * 1000) / 1000
-        if (value <= Number(node.loopA) + .02) { sdk.toast('B 点需要晚于 A 点'); return }
-        await saveLoopPoints({ loopB: value })
+        if (value <= (node.loopA ?? 0) + .02) { sdk.toast(node.loopA === undefined ? 'B 点需要晚于视频开头' : 'B 点需要晚于 A 点'); return }
+        await saveLoopPoints({ loop: true, loopB: value })
       }
       async function clearLoopPoints() { await saveLoopPoints({}, ['loopA', 'loopB']) }
       function syncPlayer() {
-        const playing = !player.paused && !player.ended, range = loopRange(), duration = Number(player.duration) || 0
+        const playing = !player.paused && !player.ended, range = loopRange(), duration = durationOf()
         play.textContent = playing ? 'Ⅱ' : '▶'; play.setAttribute('aria-label', playing ? '暂停视频' : '播放视频')
         surface.classList.toggle('is-playing', playing)
         mute.textContent = player.muted || player.volume === 0 ? '🔇' : '🔊'; mute.setAttribute('aria-label', player.muted ? '取消静音' : '静音')
         volume.value = String(player.muted ? 0 : player.volume)
         loop.classList.toggle('is-active', node.loop === true); loop.setAttribute('aria-pressed', String(node.loop === true))
         loop.title = node.loop ? range ? '关闭两点循环' : '关闭整段循环' : range ? '开启两点循环' : '开启整段循环'
-        pointsButton.classList.toggle('is-active', hasLoopA()); pointsButton.setAttribute('aria-pressed', String(hasLoopA()))
-        pointsButton.title = hasLoopA() ? `两点循环：A ${format(node.loopA)}${Number.isFinite(node.loopB) ? '，B ' + format(node.loopB) : '，播放到结尾'}` : '设置两点循环'
-        setB.disabled = !hasLoopA(); clearPoints.disabled = !hasLoopA()
-        pointsStatus.textContent = hasLoopA() ? `A ${format(node.loopA)} · ${Number.isFinite(node.loopB) ? 'B ' + format(node.loopB) : '循环到结尾'}` : '未设置，开启循环时播放整段视频'
-        markerA.hidden = !hasLoopA() || !duration; markerB.hidden = !hasLoopA() || !Number.isFinite(node.loopB) || !duration
+        const startLabel = Number.isFinite(node.loopA) ? 'A ' + format(node.loopA) : '开头'
+        const endLabel = Number.isFinite(node.loopB) ? 'B ' + format(node.loopB) : '循环到结尾'
+        pointsButton.classList.toggle('is-active', !!range); pointsButton.setAttribute('aria-pressed', String(!!range))
+        pointsStatus.textContent = range ? startLabel + ' · ' + endLabel : '设置 A 或 B 点后自动循环'
+        pointsButton.title = range ? '两点循环：' + pointsStatus.textContent : '设置两点循环'
+        clearPoints.disabled = !range
+        markerA.hidden = !Number.isFinite(node.loopA) || !duration; markerB.hidden = !Number.isFinite(node.loopB) || !duration
         if (!markerA.hidden) markerA.style.left = Math.max(0, Math.min(100, node.loopA / duration * 100)) + '%'
         if (!markerB.hidden) markerB.style.left = Math.max(0, Math.min(100, node.loopB / duration * 100)) + '%'
-        if (!seeking) progress.value = duration ? String(player.currentTime / duration * 1000) : '0'
-        time.textContent = format(player.currentTime) + ' / ' + format(duration)
+        if (!seeking && pendingSeek === null) progress.value = duration ? String(player.currentTime / duration * 1000) : '0'
+        time.textContent = format(pendingSeek === null ? player.currentTime : pendingSeek * duration) + ' / ' + format(duration)
       }
       function togglePlay() { loadVideo(player); if (player.paused || player.ended) void player.play().catch(() => {}); else player.pause() }
       async function markPlayed() {
@@ -620,7 +623,7 @@ export default function (ctx, sdk) {
           view.syncRenderedNode(node.id, { played: true })
         } finally { playedPending = false }
       }
-      player.loop = node.loop === true && !hasLoopA()
+      applyLoopMode()
       player.onplay = () => { normalizeLoopPosition(); syncPlayer(); startLoopFrame(); void safe(markPlayed)() }
       player.onpause = () => { stopLoopFrame(); syncPlayer() }
       player.onended = () => {
@@ -629,10 +632,15 @@ export default function (ctx, sdk) {
         if (node.loop && range) { player.currentTime = range.start; void player.play()?.catch(() => {}) }
         syncPlayer()
       }
-      player.onloadedmetadata = () => { syncPlayer(); applyLoopMode() }
+      function applySeek() {
+        if (pendingSeek === null || !Number.isFinite(player.duration) || player.duration <= 0) return
+        player.currentTime = pendingSeek * player.duration; pendingSeek = null
+      }
+      player.onloadedmetadata = () => { applySeek(); syncPlayer(); applyLoopMode() }
+      player.onemptied = () => { pendingSeek = null; seeking = false; syncPlayer() }
       player.ontimeupdate = () => { checkLoop(); syncPlayer() }
       player.onvolumechange = syncPlayer
-      progress.oninput = () => { seeking = true; if (Number.isFinite(player.duration)) player.currentTime = Number(progress.value) / 1000 * player.duration; syncPlayer() }
+      progress.oninput = () => { seeking = true; pendingSeek = Number(progress.value) / 1000; loadVideo(player); applySeek(); syncPlayer() }
       progress.onchange = () => { seeking = false; syncPlayer() }
       volume.oninput = () => { player.muted = Number(volume.value) === 0; player.volume = Number(volume.value); syncPlayer() }
       controls.append(play, progressWrap, time, mute, volume, pointsButton, loop)
@@ -648,7 +656,7 @@ export default function (ctx, sdk) {
   })
 
   createLibraryBrowser(ctx, sdk, view, s, storeAsset)
-  ctx.effect(() => () => { mediaObserver?.disconnect(); fileInput.remove(); videoInput.remove(); assetInput.remove() })
+  ctx.effect(() => () => { fileInput.remove(); videoInput.remove(); assetInput.remove() })
   view.extend(ctx, 'media-resize', {
     refresh() {
       if (!mediaResize) return

@@ -45,6 +45,7 @@
 .studio-reference-row.is-drop-before::before{top:-4px}
 .studio-reference-row.is-drop-after::after{bottom:-4px}
 .studio-reference-thumb{width:36px;height:42px;box-sizing:border-box;padding:0!important;overflow:hidden;flex-shrink:0;border:1px solid transparent!important;border-radius:5px!important;background:transparent!important;cursor:zoom-in}
+.studio-card .studio-reference-thumb[draggable=true]{cursor:grab}
 .studio-reference-thumb img,.studio-reference-thumb video{display:block;width:100%;height:100%;object-fit:cover;border-radius:4px;pointer-events:none}
 .studio-reference-thumb:hover,.studio-reference-thumb:focus-visible{border-color:var(--accent)!important;outline:2px solid #526c3e33;filter:brightness(1.04)}
 .studio-reference-row.is-empty{background:#fbfcf8;border-style:dashed}
@@ -126,6 +127,12 @@
 .studio-generator{box-sizing:border-box}
 .studio-app .studio-favorite-card{margin-left:auto;border:0;padding:1px 4px;font-size:18px;color:var(--accent)}
 .studio-app .studio-favorite-result{margin-left:auto;border:0;padding:1px 4px;font-size:18px;color:var(--accent)}
+.studio-app .studio-favorite-asset{margin-left:auto;border:1px solid var(--line);border-radius:7px;background:var(--asset-card-bg);padding:3px 7px;font-size:10px;line-height:1.4;color:var(--accent);white-space:nowrap}
+.studio-app .studio-favorite-asset:hover{background:var(--asset-soft-hover);border-color:var(--accent)}
+.studio-app .studio-favorite-asset.is-active{border-color:var(--accent);background:var(--accent);color:#fff}
+.studio-app[data-theme='dark'] .studio-favorite-asset.is-active{border-color:#759858;background:#5f7d45;color:#fff}
+.studio-app .studio-favorite-asset+.studio-favorite-result{margin-left:0}
+.studio-card.studio-image .studio-card-head>span:nth-child(2),.studio-card.studio-video .studio-card-head>span:nth-child(2){min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .studio-app .studio-result-parameter{margin-left:auto;border:1px dashed var(--line);background:var(--asset-card-bg);color:var(--accent);padding:4px 7px;font-size:10px;cursor:grab;white-space:nowrap}
 .studio-app .studio-result-parameter:hover{background:var(--asset-soft-hover);border-color:var(--accent)}
 .studio-prompt-label{display:flex;align-items:center;gap:8px;justify-content:space-between}

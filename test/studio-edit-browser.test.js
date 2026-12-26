@@ -7,6 +7,62 @@ import { chromium } from 'playwright'
 import { createHost } from '../server/server.js'
 import { imageFixture, until } from './helpers/studio-wavespeed.js'
 
+test('画布小地图定位未挂载卡片、保留缩放并记住开关', { skip: process.env.CORDIS_BROWSER_TEST !== '1', timeout: 30000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cordis-minimap-'))
+  let host, browser
+  t.after(async () => { await browser?.close(); await host?.close(); await rm(dir, { recursive: true, force: true }) })
+  host = await createHost({ port: 0, dataDir: dir, locationRoot: dir, initialApplication: 'studio' })
+  const origin = 'http://127.0.0.1:' + host.server.address().port
+  const readBoard = async () => (await (await fetch(origin + '/api/studio')).json()).boards[0]
+  const board = await readBoard()
+  const response = await fetch(origin + '/api/studio/edit', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Application-Session': host.applications.session }, body: JSON.stringify({
+    boardId: board.id, revision: board.revision, operations: [0, 7000].map(x => ({ type: 'add', node: { id: 'n' + x, type: 'text', x, y: 180, text: '定位 ' + x } })),
+  }) })
+  assert.equal(response.status, 200)
+  const savedRevision = (await readBoard()).revision
+  browser = await chromium.launch({ headless: true })
+  const page = await browser.newPage({ viewport: { width: 1660, height: 900 }, colorScheme: 'dark' })
+  page.setDefaultTimeout(5000)
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.goto(origin)
+  const map = page.locator('.studio-minimap-map'), zoom = page.getByLabel('画布缩放')
+  const far = page.locator('[data-node=n7000]'), near = page.locator('[data-node=n0]')
+  await near.waitFor(); await zoom.selectOption('125')
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  assert.equal(await far.count(), 0)
+  // Find the actual rightmost marker, independent of map scale and padding.
+  const marker = await map.locator('canvas').evaluate(canvas => {
+    const { width, height } = canvas, pixels = canvas.getContext('2d').getImageData(0, 0, width, height).data
+    let x = 0, y = 0, count = 0
+    for (let i = 0; i < pixels.length; i += 4) {
+      const col = (i / 4) % width
+      if (pixels[i + 3] && col > width / 2) { x += col; y += Math.floor(i / 4 / width); count++ }
+    }
+    return { x: x / count * canvas.clientWidth / width, y: y / count * canvas.clientHeight / height }
+  })
+  await map.click({ position: marker }); await far.waitFor()
+  const stage = await page.locator('.studio-stage').boundingBox(), target = await far.boundingBox()
+  assert.ok(Math.abs(target.x + target.width / 2 - stage.x - stage.width / 2) < 90)
+  assert.equal(await zoom.inputValue(), '125')
+  await page.getByRole('button', { name: '返回视图' }).click(); await near.waitFor()
+  await page.getByRole('button', { name: '隐藏小地图' }).click(); await page.reload()
+  await page.getByRole('button', { name: '显示小地图' }).waitFor()
+  assert.equal(await map.isVisible(), false)
+  await page.setViewportSize({ width: 840, height: 700 })
+  await page.getByRole('button', { name: '显示小地图' }).click()
+  const bounds = await map.boundingBox(), toolbar = await page.locator('.studio-viewport-controls').boundingBox()
+  assert.ok(bounds.y + bounds.height < toolbar.y)
+  await page.mouse.move(bounds.x + 18, bounds.y + bounds.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(bounds.x + bounds.width - 13, bounds.y + bounds.height / 2, { steps: 6 })
+  await page.mouse.up()
+  await far.waitFor()
+  assert.equal(await page.locator('.studio-selection-box').isVisible(), false)
+  assert.equal((await readBoard()).revision, savedRevision, '地图导航不应产生画板编辑')
+  assert.deepEqual(errors, [])
+})
+
 test('画布操作立即响应，网络和独立字段冲突自动恢复，真正冲突保留修改', { skip: process.env.CORDIS_BROWSER_TEST !== '1', timeout: 45000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'cordis-edit-browser-'))
   let host, browser, page

@@ -42,6 +42,8 @@ export interface CanvasSession {
   imageUrl(id: string, thumbnail?: boolean): string
   mediaKind(asset?: CanvasAsset): 'image' | 'video'
   mediaUrl(asset: CanvasAsset): string
+  requestVideoPoster(asset: CanvasAsset, listener: (src: string | null) => void): () => void
+  watchVideoPoster(element: HTMLVideoElement | HTMLImageElement, asset: CanvasAsset, size?: 'small'): () => void
   uploadMedia(file: File, signal?: AbortSignal, progress?: (percent: number) => void): Promise<CanvasAsset>
   api<T = unknown>(path: string, body?: unknown): Promise<T>
   saveViewport(): Promise<void>
